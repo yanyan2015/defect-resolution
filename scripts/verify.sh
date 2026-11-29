@@ -5,6 +5,7 @@
 #   verify.sh <repo> <candidate> --A <问题版本> --B <修复版本>
 #             [--path P]... [--sym S]... [--symfile FILE] [--range S,E]
 #             [--fixed FILE] [--run-cmd 'CMD'] [--no-run] [--keep] [--context N]
+#             [--timeout SEC]
 #
 # 安全：所有需要改工作树的操作（bisect / revert）都在**临时 worktree** 中执行，
 #       绝不触碰用户仓库的工作区与索引（--keep 保留临时 worktree 供人工排查）。
@@ -37,6 +38,10 @@
 #
 # --keep：保留验证用的临时 worktree 供人工排查（**真的保留**，不会删掉）。
 #         保留时输出完整路径与可复制的清理命令。
+#
+# --timeout SEC：判据命令的截止时间（默认 300 秒）。判据卡住（等网络/
+#         等 stdin/跑不完的测试/起了守护进程）时，超时后杀掉整棵进程树，
+#         该提交按"无法判断"跳过 —— **不会**被当成"缺陷已消失"。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib.sh
@@ -45,6 +50,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=""; CAND=""; AA=""; BB=""
 PATHS=(); SYMS=(); SYMFILE=""; RANGE=""; FIXED=""
 RUNCMD=""; NO_RUN=0; KEEP=0; CTX=3
+# 判据命令的截止时间（秒）。默认取 lib.sh 的默认值，可用 --timeout 覆盖。
+CRIT_TIMEOUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --A)           AA="${2:-}"; shift 2 ;;
@@ -63,6 +70,8 @@ while [ $# -gt 0 ]; do
     --fixed=*)     FIXED="${1#*=}"; shift ;;
     --run-cmd)     RUNCMD="${2:-}"; shift 2 ;;
     --run-cmd=*)   RUNCMD="${1#*=}"; shift ;;
+    --timeout)     CRIT_TIMEOUT="${2:-}"; shift 2 ;;
+    --timeout=*)   CRIT_TIMEOUT="${1#*=}"; shift ;;
     --no-run)      NO_RUN=1; shift ;;
     --keep)        KEEP=1; shift ;;
     --context)     CTX="${2:-3}"; shift 2 ;;
@@ -78,6 +87,15 @@ REPO=$(cd "$REPO" && pwd)
 CAND=$(resolve_ref "$REPO" "$CAND") || die "候选 commit 无法解析: $CAND"
 CAND_P=$(git -C "$REPO" rev-parse --verify --quiet "${CAND}^" 2>/dev/null || true)
 [ -n "$CAND_P" ] || die "候选 commit 没有父提交（根提交），无法做父提交对比"
+
+# 判据命令的截止时间。写错（非法/非正数）时**明确报错**而不是悄悄用默认值。
+if [ -n "$CRIT_TIMEOUT" ]; then
+  case "$CRIT_TIMEOUT" in
+    ''|*[!0-9]*) die "--timeout 必须是正整数秒数: '$CRIT_TIMEOUT'" ;;
+  esac
+  [ "$CRIT_TIMEOUT" -gt 0 ] || die "--timeout 必须大于 0: '$CRIT_TIMEOUT'"
+fi
+CRIT_TIMEOUT=$(criterion_timeout "$CRIT_TIMEOUT")
 
 RES_A="n/a"; RES_B="n/a"; RES_C="n/a"
 if [ "${#PATHS[@]}" -gt 0 ]; then
@@ -313,13 +331,62 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
       # 必须让 git **跳过**这个提交（exit 125），而不是当成 "bad"（缺陷已消失）。
       # 否则"编译器没装"这类构建失败会被误判成"这个提交修好了 bug"。
       CRIT="$TMP/criterion.sh"
+      # 用户命令写进**独立文件**，不内嵌进引号字符串 ——
+      # 内嵌时的引号转义很容易出错（命令里有单引号、反引号、$ 等都会踩坑）。
+      # 写文件后由 `bash <file>` 执行，语义与用户直接敲这条命令一致。
+      USERCMD="$TMP/user_criterion.sh"
       {
         printf '#!/usr/bin/env bash\n'
         printf 'cd "%s" || exit 125\n' "$WT"
         printf '%s\n' "$RUNCMD"
-        printf '\n'
+      } > "$USERCMD"
+      chmod +x "$USERCMD" 2>/dev/null || true
+      {
+        printf '#!/usr/bin/env bash\n'
+        printf '# --- 带截止时间执行判据（防卡死）---\n'
+        printf '# git bisect run 会**逐个提交**调用本脚本。判据若卡住\n'
+        printf '# （等网络/等 stdin/跑不完的测试/起了守护进程），\n'
+        printf '# 整个 bisect 就会挂死 —— 所以必须有截止时间。\n'
+        printf '#\n'
+        printf '# 超时后杀掉**整棵进程树**：只杀顶层进程会留下孤儿继续跑\n'
+        printf '# （make → cc → ld 这种嵌套很常见）。\n'
+        printf '#\n'
+        printf '# 超时 → 125 → git **跳过**该提交（与"无法判断"同类）。\n'
+        printf '# 绝不能当成 "bad"（缺陷已消失）—— 那会得出一个基于\n'
+        printf '# 超时假象的修复结论，比没有结论更糟。\n'
+        printf 'LIMIT=%s\n' "$CRIT_TIMEOUT"
+        printf 'OUT=$(mktemp)\n'
+        printf 'if command -v timeout >/dev/null 2>&1; then\n'
+        printf '  timeout -k 5 "$LIMIT" bash "%s" >"$OUT" 2>&1 </dev/null\n' "$USERCMD"
+        printf '  rc=$?\n'
+        printf 'else\n'
+        printf '  # 纯 bash 回退（macOS 没有 coreutils timeout）：\n'
+        printf '  # set -m 让后台作业成为独立进程组的组长，\n'
+        printf '  # 于是 `kill -- -PID` 能整组杀掉。\n'
+        printf '  set -m\n'
+        printf '  ( exec bash "%s" ) >"$OUT" 2>&1 </dev/null &\n' "$USERCMD"
+        printf '  pid=$!\n'
+        printf '  set +m\n'
+        printf '  rc=125; elapsed=0\n'
+        printf '  while kill -0 "$pid" 2>/dev/null; do\n'
+        printf '    if [ "$elapsed" -ge "$LIMIT" ]; then\n'
+        printf '      kill -TERM -- "-$pid" 2>/dev/null || true\n'
+        printf '      sleep 1\n'
+        printf '      kill -KILL -- "-$pid" 2>/dev/null || true\n'
+        printf '      kill -KILL "$pid" 2>/dev/null || true\n'
+        printf '      rc=124\n'
+        printf '      break\n'
+        printf '    fi\n'
+        printf '    sleep 1; elapsed=$((elapsed+1))\n'
+        printf '  done\n'
+        printf '  wait "$pid" 2>/dev/null || true\n'
+        printf 'fi\n'
+        printf 'cat "$OUT"; rm -f "$OUT"\n'
+        printf 'if [ "$rc" = "124" ]; then\n'
+        printf '  echo "判据超时（超过 ${LIMIT} 秒）—— 跳过该提交" >&2\n'
+        printf '  exit 125\n'
+        printf 'fi\n'
         printf '# --- 三态翻译（由 verify.sh 自动追加）---\n'
-        printf 'rc=$?\n'
         printf 'case "$rc" in\n'
         printf '  0)   exit 0   ;;\n'   # 缺陷仍在   → git good
         printf '  1)   exit 1   ;;\n'   # 缺陷已消失 → git bad
@@ -344,7 +411,28 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
       FBC=$(grep -m1 -E "is the first '?bad'? commit" "$BOUT" | grep -oE '[0-9a-f]{7,40}' | head -1 || true)
       set -e
       tail -n 25 "$BOUT" || true
-      if [ -n "$FBC" ]; then
+
+      # ⚠ 重要：git 在**所有提交都被跳过**时，输出的是
+      #     "The first 'bad' commit could be any of:" + 候选列表
+      # 它的措辞里同样含有 "first 'bad' commit" —— 会被上面的正则误匹配，
+      # 于是把"一个提交都没测成"当成"成功定位到 first bad commit"。
+      #
+      # 这在判据超时时必然发生（全部跳过）—— 结论会变成"方法 A 通过"，
+      # 而实际上**什么都没验证**。那是一个基于超时假象的假结论，
+      # 比没有结论糟糕得多。所以这里必须先识别这种情况。
+      SKIPPED_ALL=0
+      if grep -qE "only 'skip'ped commits left|could be any of|cannot bisect more" "$BOUT"; then
+        SKIPPED_ALL=1
+        FBC=""
+      fi
+
+      if [ "$SKIPPED_ALL" = "1" ]; then
+        RES_A="inconclusive(所有提交都被跳过，未验证任何提交)"
+        printf '判定: **所有提交都被跳过**（判据未能对任何提交给出结论）—— 无法验证。\n'
+        printf '      常见原因：判据命令超时（--timeout %s 秒太短）、判据返回了 125 或其它非预期退出码、\n' "$CRIT_TIMEOUT"
+        printf '      或构建环境异常（缺编译器/缺依赖）。\n'
+        printf '      这**不是**"验证通过" —— 请调大 --timeout 或修好判据命令后重跑。\n'
+      elif [ -n "$FBC" ]; then
         printf 'first bad commit = %s  (%s)\n' "$FBC" "$(subject_of "$REPO" "$FBC")"
         if [ "$(resolve_ref "$REPO" "$FBC")" = "$CAND" ]; then
           RES_A="pass(首个使报错消失的提交)"
@@ -426,11 +514,18 @@ else
         if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
           printf -- '--- 回滚后运行判据命令（三态约定：0=缺陷仍在 1=缺陷已消失 125=跳过）---\n'
           set +e
-          ( cd "$WT2" && bash -c "$RUNCMD" ) > "$TMP2/run.out" 2>&1
-          RRC2=$?
+          # dr_run_criterion 的返回值恒为 0 —— 真实退出码在 DR_CRIT_RAW_RC 里。
+          dr_run_criterion "$WT2" "$RUNCMD" "$CRIT_TIMEOUT" > "$TMP2/run.out" 2>&1
+          RRC2="$DR_CRIT_RAW_RC"
           set -e
           tail -n 15 "$TMP2/run.out" || true
           printf '退出码 = %s\n' "$RRC2"
+          # 超时 → 无法判断（不是"触发条件没重建"）
+          if [ "$DR_CRIT_TIMED_OUT" = "yes" ]; then
+            RES_C="inconclusive(revert 后判据超时，无法判断)"
+            printf '判定: 回滚后判据命令超时（超过 %s 秒）—— 无法判断触发条件是否重建\n' "$CRIT_TIMEOUT"
+            printf '      超时不是"缺陷已消失"，也不是"触发条件没重建" —— 一律按无法判断处理。\n'
+          else
           case "$RRC2" in
             0)
               RES_C="pass(revert 后触发条件重建(判据=0)，与 bisect 约定一致)"
@@ -450,6 +545,7 @@ else
               printf '      非预期退出码通常意味着构建环境异常（缺编译器/缺依赖）。\n'
               ;;
           esac
+          fi
         fi
       fi
       # 清理未提交的 revert（worktree 即将被删除，重置只是保险）

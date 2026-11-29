@@ -405,11 +405,11 @@ The skill ships eight forensic scripts, each usable standalone.
 |---|---|---|
 | `acquire.sh` | Stage 0: obtain a repository | `--checkout` `--full` `--offline` (forces zero network) |
 | `anchor.sh` | Stage 1: version anchors | `--path` `--limit`; pass `-` as the good version for fallback mode |
-| `version_bisect.sh` | Stage 1.5: **version-axis** determination | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--tag-list` |
+| `version_bisect.sh` | Stage 1.5: **version-axis** determination | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--tag-list` |
 | `extract_symbols.py` | Stage 2: symbol/keyword extraction | `--kind syms\|greps\|paths` |
 | `collect.sh` | Stage 2: six-channel evidence collection | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` |
 | `inspect.sh` | Stage 3: candidate triage card + version attribution | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--keep` |
+| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` |
 | `report.sh` | When the latest code is still broken: upstream issue draft / fix suggestions | invoked automatically by `version_bisect.sh`; rarely run directly |
 
 **Criterion exit-code contract** (identical in `version_bisect.sh` and `verify.sh`):
@@ -427,6 +427,21 @@ The skill ships eight forensic scripts, each usable standalone.
 >
 > ⚠ `--run-cmd` **executes the shell command you provide** (inside a temporary
 > worktree). Only use it on repositories you trust.
+
+**Criterion timeout (prevents hangs)**: a criterion command may never return —
+waiting on the network, waiting on stdin, a test suite that never finishes, or a
+daemon it started. Criteria therefore carry a deadline (300 s by default,
+override with `--timeout`); on expiry the **whole process tree** is killed
+(killing only the top-level process leaves orphans running) and that version is
+judged `UNKNOWN`.
+
+> A timeout maps to `UNKNOWN`, never to `GOOD` — "I couldn't reach a conclusion
+> in reasonable time" is not "the defect is gone". Treating it as GOOD would
+> produce a fix conclusion based on a timeout illusion, which is worse than no
+> conclusion at all.
+>
+> Use a wider limit such as `--timeout 1800` when the criterion genuinely needs
+> to run for a long time.
 
 `collect.sh` emits a **weighted evidence table**; the machine-readable line format is:
 

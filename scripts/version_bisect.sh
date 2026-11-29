@@ -27,6 +27,8 @@
 #   --contains TEXT    判据：文件里不再含这段文本 → 视为已修复（可多次）
 #   --missing TEXT     判据：文件里**开始**含这段文本 → 视为已修复（可多次）
 #   --run-cmd CMD      判据命令（三态约定，见下）
+#   --timeout SEC     判据命令的截止时间（秒，默认 300）。超时 → UNKNOWN，
+#                     并杀掉整棵进程树，防止判据卡死后取证流程挂死
 #   --error-file FILE  报错原文（用于在「最新版仍未修复」时生成社区报告/修改建议）
 #   --tag-list         只列出区间内的版本序列，不做判定
 #   --all-versions     列出仓库所有发布版本（不限区间）
@@ -70,6 +72,8 @@ REPO=""; BAD_REF=""; GOOD_REF=""
 PATHS=(); SYMS=(); CONTAINS=(); MISSING=(); RUNCMD=""
 RANGE=""
 TAGLIST_ONLY=0; ALL_VERSIONS=0
+# 判据命令的截止时间（秒）。默认取 lib.sh 的默认值，可用 --timeout 覆盖。
+CRIT_TIMEOUT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -85,6 +89,8 @@ while [ $# -gt 0 ]; do
     --missing=*)  MISSING+=("${1#*=}"); shift ;;
     --run-cmd)    RUNCMD="${2:-}"; shift 2 ;;
     --run-cmd=*)  RUNCMD="${1#*=}"; shift ;;
+    --timeout)    CRIT_TIMEOUT="${2:-}"; shift 2 ;;
+    --timeout=*)  CRIT_TIMEOUT="${1#*=}"; shift ;;
     --error-file) DR_ERROR_FILE="${2:-}"; shift 2 ;;
     --error-file=*) DR_ERROR_FILE="${1#*=}"; shift ;;
     --tag-list)   TAGLIST_ONLY=1; shift ;;
@@ -120,6 +126,16 @@ else
   GOOD_SHA=$(resolve_ref "$REPO" "$GOOD_REF") || die "好版本无法解析: $GOOD_REF"
 fi
 for i in "${!PATHS[@]}"; do PATHS[$i]=$(rel_path "$REPO" "${PATHS[$i]}"); done
+
+# 判据命令的截止时间。写错（非法/非正数）时**明确报错**而不是悄悄用默认值 ——
+# 用户以为设了 10 秒结果跑满 300 秒，比报错更难察觉。
+if [ -n "$CRIT_TIMEOUT" ]; then
+  case "$CRIT_TIMEOUT" in
+    ''|*[!0-9]*) die "--timeout 必须是正整数秒数: '$CRIT_TIMEOUT'" ;;
+  esac
+  [ "$CRIT_TIMEOUT" -gt 0 ] || die "--timeout 必须大于 0: '$CRIT_TIMEOUT'"
+fi
+CRIT_TIMEOUT=$(criterion_timeout "$CRIT_TIMEOUT")
 
 # --run-cmd 与静态判据不能混用：两者的"GOOD"定义不同（一个是命令退出码，
 # 一个是内容比对），混在一起时"修复版本"的含义取决于实现细节，
@@ -299,6 +315,11 @@ path_readable() {
 
 # 在 worktree 里跑用户命令，按三态约定解释退出码。
 #   0 → BAD；1 → GOOD；125 → UNKNOWN；其它非 0 → UNKNOWN
+#
+# 超时保护：判据命令可能永远不返回（等网络、等 stdin、跑不完的测试、
+# 起了守护进程）。没有截止时间时 bisect 会一直挂在那个提交上 ——
+# 整个取证流程看起来"卡死"。所以走 dr_run_criterion（带进程组 kill）。
+# 超时**归入 UNKNOWN**，绝不当成 GOOD —— "没能判断" ≠ "缺陷已消失"。
 run_criterion() {
   local repo="$1" sha="$2" cmd="$3"
   local WT TMPV
@@ -311,10 +332,13 @@ run_criterion() {
     return 0
   fi
   RUN_COUNT=$((RUN_COUNT+1))
-  local rc=0
   set +e
-  ( cd "$WT" && bash -c "$cmd" ) >"$TMPV/run.out" 2>&1
-  rc=$?
+  # 注意：dr_run_criterion 的**返回值恒为 0** —— 判据的真实退出码在
+  # DR_CRIT_RAW_RC 里，全局变量传出。拿 $? 当退出码会永远得到 0，
+  # 于是每个版本都被判成 BAD（"缺陷仍在"）—— 一个看起来能跑、
+  # 结论却全错的故障。
+  dr_run_criterion "$WT" "$cmd" "$CRIT_TIMEOUT" >"$TMPV/run.out" 2>&1
+  rc="$DR_CRIT_RAW_RC"
   set -e
   git -C "$repo" worktree remove --force "$WT" >/dev/null 2>&1 || true
   # 先把输出摘出来，再删临时目录（错误信息里要引用它）
@@ -323,6 +347,14 @@ run_criterion() {
     out_head=$(sed 's/^/          /' "$TMPV/run.out" 2>/dev/null | head -n 10)
   fi
   rm -rf "$TMPV" 2>/dev/null || true
+
+  # 超时 → UNKNOWN（不是 BAD 也不是 GOOD）
+  if [ "$DR_CRIT_TIMED_OUT" = "yes" ]; then
+    CHECK_STATUS="UNKNOWN"
+    CHECK_REASON="判据命令超时（超过 ${CRIT_TIMEOUT} 秒）—— 视为无法判断; 超时不是"缺陷已消失"，不能当成已修复; 输出: $out_head"
+    return 0
+  fi
+
   case "$rc" in
     0)   CHECK_STATUS="BAD";    CHECK_REASON="判据命令返回 0（缺陷仍存在）" ;;
     1)   CHECK_STATUS="GOOD";   CHECK_REASON="判据命令返回 1（缺陷已消失）" ;;

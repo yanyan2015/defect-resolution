@@ -186,7 +186,7 @@ git clone https://github.com/yanyan2015/defect-resolution.git ~/.claude/skills/d
 
 ### 使用
 
-装好之后直接说人话：
+装好之后直接说：
 
 ```text
 帮我确认这个 bug 是在哪个版本、哪次提交修好的：
@@ -389,11 +389,11 @@ skill 自带 8 个取证脚本，都可以直接单独调用。
 |---|---|---|
 | `acquire.sh` | 阶段 0：获取仓库 | `--checkout` `--full` `--offline`（强制零网络） |
 | `anchor.sh` | 阶段 1：版本锚点 | `--path` `--limit`；修复版本传 `-` 进入降级模式 |
-| `version_bisect.sh` | 阶段 1.5：**版本维度**判定 | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--tag-list` |
+| `version_bisect.sh` | 阶段 1.5：**版本维度**判定 | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--tag-list` |
 | `extract_symbols.py` | 阶段 2：符号/关键词抽取 | `--kind syms\|greps\|paths` |
 | `collect.sh` | 阶段 2：六通道取证 | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` |
 | `inspect.sh` | 阶段 3：候选语义卡片 + 版本归属 | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--keep` |
+| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` |
 | `report.sh` | 最新版仍未修复时：社区 issue 草稿 / 修改建议 | 由 `version_bisect.sh` 自动调用，一般不直接执行 |
 
 **判据三态约定**（`version_bisect.sh` 与 `verify.sh` 完全一致）：
@@ -410,6 +410,15 @@ skill 自带 8 个取证脚本，都可以直接单独调用。
 >
 > ⚠ `--run-cmd` 会**执行用户提供的 shell 命令**（在临时 worktree 里）。
 > 只对信任的仓库使用。
+
+**判据超时（防卡死）**：判据命令可能永远不返回（等网络、等 stdin、跑不完的
+测试、起了守护进程）。所以判据带截止时间（默认 300 秒，`--timeout` 覆盖），
+超时会**杀掉整棵进程树**（只杀顶层会留下孤儿继续跑），该版本判 `UNKNOWN`。
+
+> 超时归入 `UNKNOWN` 而不是 `GOOD` —— "我没能在合理时间内得到结论" ≠ "缺陷已消失"。
+> 把它当成 `GOOD` 会输出一个基于超时假象的修复结论，比没有结论糟糕得多。
+>
+> 判据确实要跑很久时用 `--timeout 1800` 之类的更宽时限。
 
 `collect.sh` 的输出是**加权证据表**，机器可读行格式：
 

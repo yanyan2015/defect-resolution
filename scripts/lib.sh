@@ -463,3 +463,207 @@ mktmpdir() {
   mkdir -p "$d"
   printf '%s\n' "$d"
 }
+
+# ---------------------------------------------------------------------------
+# 带截止时间执行判据命令
+#
+# 问题：--run-cmd 执行的是**用户提供的命令**。它可能永远不返回 ——
+#   · 判据在等一个永远不会到来的输入（等网络、等 stdin、跑不完的测试）
+#   · 判据启动了守护进程 / 后台服务
+#   · 判据进了交互式等待（等用户按回车）
+# 没有超时的话，bisect 会一直挂在那个提交上，整个取证流程看起来"卡死"。
+#
+# 为什么不用 `timeout` 命令：
+#   GNU coreutils 的 timeout 在 Linux 上有，macOS **没有**（要 brew 装 coreutils
+#   才有 gtimeout），Windows Git Bash 的 coreutils 版本也不保证带。
+#   依赖它就等于"部分平台能防卡死、部分平台不能" —— 不能接受。
+#   所以这里用 bash 自带的能力实现，行为在所有平台一致。
+#
+# 核心手法：**进程组**。
+#   判据命令经常自己再 fork 子进程（make → cc → ld）。只 kill 顶层进程，
+#   孙进程会变成孤儿继续跑 —— 甚至继续持有终端/文件锁，让"杀掉了"变成假象。
+#   `set -m` 让后台作业成为**独立进程组的组长**，于是
+#   `kill -- -PGID` 能一次性干掉整棵进程树。
+#
+# 退出码语义（关键）：**超时不是"判据失败"，而是"无法判断"**。
+#   判据约定的三态是 0=BAD / 1=GOOD / 125=UNKNOWN。
+#   超时 → 125（UNKNOWN），与"编译器没装""依赖缺失"同一类 ——
+#   都意味着"我没能在合理时间内得到结论"，**绝不能**当成 GOOD。
+#   这与整个项目的取向一致：归因错误比归因失败更糟。
+# ---------------------------------------------------------------------------
+
+# 默认截止时间（秒）。优先级：显式参数 > 环境变量 DR_CRITERION_TIMEOUT > 默认值。
+DR_CRITERION_TIMEOUT_DEFAULT=300
+
+# 解析截止时间。非法/非正数 → 退回默认值
+# （不能让用户写错一个值就把防卡死保护悄悄关掉了）。
+# 用法：criterion_timeout [值]
+criterion_timeout() {
+  local t="${1:-}"
+  if [ -z "$t" ]; then t="${DR_CRITERION_TIMEOUT:-}"; fi
+  case "$t" in
+    ''|*[!0-9]*) t="$DR_CRITERION_TIMEOUT_DEFAULT" ;;
+  esac
+  [ "$t" -gt 0 ] 2>/dev/null || t="$DR_CRITERION_TIMEOUT_DEFAULT"
+  printf '%s\n' "$t"
+}
+
+# 杀掉一个进程组（先 TERM 后 KILL）。
+# $1 = PGID（进程组 id，通常等于该组组长的 pid）。
+kill_process_group() {
+  local pgid="$1" sig="${2:-TERM}"
+  [ -n "$pgid" ] || return 0
+  # `kill -- -PGID` 需要 "--" 挡住以 "-" 开头的参数被当成选项。
+  kill -"$sig" -- "-$pgid" 2>/dev/null || kill -"$sig" -"$pgid" 2>/dev/null || true
+  # 进程组 kill 失败时的保险：直接杀组长。
+  kill -"$sig" "$pgid" 2>/dev/null || true
+  return 0
+}
+
+# 轮询用的 sleep。优先用小数秒（快），平台不支持时退回 1 秒。
+DR_SLEEP_FRACTIONAL="auto"
+dr_sleep_tick() {
+  case "$DR_SLEEP_FRACTIONAL" in
+    yes) sleep 0.2; return 0 ;;
+    no)  sleep 1;   return 0 ;;
+  esac
+  if sleep 0.2 2>/dev/null; then
+    DR_SLEEP_FRACTIONAL="yes"
+  else
+    DR_SLEEP_FRACTIONAL="no"
+    sleep 1
+  fi
+}
+
+# 在目录 $1 里执行命令 $2，带截止时间 $3（秒）。
+#
+# stdout：命令的输出（原样）。
+# 返回码：命令的真实退出码；超时返回 124（与 coreutils timeout 一致，便于识别）。
+# 全局：DR_EXEC_STATUS = ok | timeout
+#
+# 注意：这里**不**把状态行混进 stdout —— 调用方要分别处理"命令输出"与
+#       "执行状态"，否则状态行会污染判据的输出内容。
+DR_EXEC_STATUS=""
+dr_exec_with_timeout() {
+  local dir="$1" cmd="$2" limit="$3"
+  local tmpd out_file rc_file pid rc=0
+  DR_EXEC_STATUS="error"
+
+  tmpd=$(mktmpdir)
+  out_file="$tmpd/out"; rc_file="$tmpd/rc"
+  : > "$out_file"; : > "$rc_file"
+
+  # 保存 monitor 状态（set -m 之后要恢复，不能污染调用方的 shell）。
+  local had_m=0
+  case "$-" in *m*) had_m=1 ;; esac
+
+  set -m
+  (
+    cd "$dir" 2>/dev/null || { printf '126' > "$rc_file"; exit 126; }
+    # 判据在**子 shell** 里跑，退出码写进 rc_file。
+    # 用 `bash -c` 而不是 `exec` —— exec 会替换掉当前 shell，
+    # 后面的写 rc_file 就没了。
+    bash -c "$cmd"
+    __dr_rc=$?
+    printf '%s' "$__dr_rc" > "$rc_file"
+    exit "$__dr_rc"
+  ) >"$out_file" 2>&1 </dev/null &
+  pid=$!
+  [ "$had_m" = "1" ] || set +m
+
+  # 轮询等待。为什么不用 `wait`：命令超时时我们要**主动杀掉**它，
+  # `wait` 会一直阻塞。为什么不用 `timeout` 命令：macOS 没有（见上方说明）。
+  #
+  # 计时用 `SECONDS`（bash 内建整数秒计数器，bash 3.2 就有），
+  # 但不能直接改它 —— 那会影响调用方的 shell 状态。
+  # 所以这里自己数轮次：每轮 dr_sleep_tick 约 0.2 秒（小数 sleep 不可用时是 1 秒）。
+  local ticks=0 tick_limit=$((limit * 5))
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$ticks" -ge "$tick_limit" ]; then
+      kill_process_group "$pid" TERM
+      # 给一点时间优雅退出；不响应 TERM 的再上 KILL。
+      # 最多 5 轮（≈1 秒）—— 判据命令是构建/测试，TERM 后通常能很快收尾；
+      # 真的要清理资源也用不了 1 秒。
+      local grace=0
+      while [ "$grace" -lt 5 ] && kill -0 "$pid" 2>/dev/null; do
+        dr_sleep_tick; grace=$((grace+1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill_process_group "$pid" KILL
+        dr_sleep_tick
+      fi
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      DR_EXEC_STATUS="timeout"
+      cat "$out_file"
+      rm -rf "$tmpd" 2>/dev/null || true
+      return 124
+    fi
+    dr_sleep_tick
+    ticks=$((ticks+1))
+  done
+
+  # 进程已结束 → 取真实退出码。
+  # 退出码由子进程自己写进 rc_file（比 `wait` 更可靠：
+  # bash 回收后台作业后 wait 的行为在极端情况下不保证）。
+  if [ -s "$rc_file" ]; then
+    rc=$(tr -dc '0-9' < "$rc_file")
+    [ -n "$rc" ] || rc=125
+  else
+    rc=125
+  fi
+  wait "$pid" 2>/dev/null || true
+  DR_EXEC_STATUS="ok"
+  cat "$out_file"
+  rm -rf "$tmpd" 2>/dev/null || true
+  return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# 判据三态判定
+#
+# 退出码 → 状态（0=BAD 缺陷仍在 / 1=GOOD 缺陷已消失 / 其它=UNKNOWN 无法判断）。
+# 超时**归入 UNKNOWN** —— 它表示"我没能在合理时间内得到结论"，
+# 绝不等于"缺陷已消失"。
+# ---------------------------------------------------------------------------
+DR_CRIT_STATUS=""
+DR_CRIT_RAW_RC=""
+DR_CRIT_TIMED_OUT="no"
+
+dr_criterion_status() {  # $1 = 原始退出码；$2 = timed_out(yes/no)
+  DR_CRIT_RAW_RC="$1"
+  DR_CRIT_TIMED_OUT="${2:-no}"
+  case "$1" in
+    0)   DR_CRIT_STATUS="BAD" ;;
+    1)   DR_CRIT_STATUS="GOOD" ;;
+    *)   DR_CRIT_STATUS="UNKNOWN" ;;
+  esac
+  return 0
+}
+
+# 状态 → git bisect 语义下的退出码（0=good/缺陷仍在，1=bad/缺陷已消失，125=跳过）。
+# 与判据三态恰好同向 —— 见 verify.sh 里的说明。
+dr_criterion_exit_code() {
+  case "$DR_CRIT_STATUS" in
+    BAD)  printf '0\n' ;;
+    GOOD) printf '1\n' ;;
+    *)    printf '125\n' ;;
+  esac
+}
+
+# 在 $1 目录执行判据命令 $2（截止时间 $3 秒），并按三态判定。
+#
+# 结果通过全局 DR_CRIT_STATUS / DR_CRIT_RAW_RC / DR_CRIT_TIMED_OUT 传出。
+# 返回码：始终为 0 —— **不要**拿它的返回值当判据退出码用
+# （判据退出码在 DR_CRIT_RAW_RC 里）。这里固定返回 0 是为了
+# 在 `set -e` 下不会误杀调用方。
+dr_run_criterion() {
+  local dir="$1" cmd="$2" limit="$3" rc=0
+  dr_exec_with_timeout "$dir" "$cmd" "$limit" || rc=$?
+  if [ "$DR_EXEC_STATUS" = "timeout" ]; then
+    dr_criterion_status 124 yes
+  else
+    dr_criterion_status "$rc" no
+  fi
+  return 0
+}

@@ -1569,6 +1569,88 @@ mark_done
 fi
 
 # ============================================================================
+# 场景 40：判据命令超时 —— 不能卡死，也不能把超时当成"已修复"
+#
+# 背景：--run-cmd 执行的是用户给的命令。它可能永远不返回（等网络、等 stdin、
+# 跑不完的测试、起了守护进程）。没有截止时间时 bisect 会一直挂在那个提交上，
+# 整个取证流程看起来"卡死"。
+#
+# 两条必须同时成立的性质：
+#   1. **会返回** —— 超时后杀掉整棵进程树，流程继续。
+#   2. **不撒谎** —— 超时归入 UNKNOWN，绝不能当成 GOOD（缺陷已消失）。
+#      "我没能在合理时间内得到结论" ≠ "缺陷已消失"。
+#      把它当成 GOOD 会输出一个基于超时假象的修复结论，比没有结论糟糕得多。
+# ============================================================================
+if scenario "criterion_timeout"; then
+  REPO=$(new_repo timeout)
+  cd "$REPO" || exit 1
+  printf 'int f(void){ BUG_MARKER; return 1; }\n' > src/a.c
+  git add -A >/dev/null; git commit -qm "v1" >/dev/null; git tag v1.0
+  printf 'int f(void){ return 1; }\n' > src/a.c
+  git commit -qam "fix" >/dev/null; git tag v1.1
+
+  # ① 超时的判据 → 版本判 UNKNOWN，不产出 FIX_VERSION
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.1 \
+        --run-cmd 'sleep 300' --timeout 2 2>&1); RC=$?
+  [ "$RC" -ne 124 ] && ok "超时的判据没有把脚本卡死（脚本正常返回）" \
+                    || bad "判据超时后脚本被拖死"
+  assert_contains "$OUT" "v1.0=UNKNOWN" "超时判据 → 该版本判 UNKNOWN"
+  assert_contains "$OUT" "v1.1=UNKNOWN" "超时判据 → 该版本判 UNKNOWN"
+  assert_not_contains "$OUT" "v1.1=GOOD" "超时没有被当成 GOOD（缺陷已消失）"
+  assert_contains "$OUT" "FIX_VERSION=" "超时时不产出伪造的 FIX_VERSION"
+  assert_not_contains "$OUT" "FIX_VERSION=v1.1" "超时时不产出伪造的 FIX_VERSION（值）"
+
+  # ② 超时应杀掉**整棵进程树** —— 只杀顶层会留下孤儿进程继续跑
+  #    （make → cc → ld 这种嵌套很常见）。孤儿进程会继续占资源、
+  #    甚至持有终端/文件锁，让"杀掉了"变成假象。
+  GCFILE="$WORKROOT/timeout_gc.pid"
+  rm -f "$GCFILE"
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.1 \
+        --run-cmd "sleep 300 & echo \$! > '$GCFILE'; sleep 300" --timeout 2 2>&1)
+  sleep 1
+  if [ -f "$GCFILE" ]; then
+    GC=$(tr -dc '0-9' < "$GCFILE")
+    if [ -n "$GC" ] && kill -0 "$GC" 2>/dev/null; then
+      bad "超时后孙进程仍在运行（${GC}）—— 进程树没被整棵杀掉"
+      kill -KILL "$GC" 2>/dev/null || true
+    else
+      ok "超时后整棵进程树被杀掉（孙进程已退出）"
+    fi
+  else
+    info "判据没留下 pid 文件（可能没跑到那步）—— 跳过进程树检查"
+    ok "进程树检查跳过（不算失败）"
+  fi
+
+  # ③ 正常判据不受影响 —— 超时保护不能把正常路径也搞坏
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.1 \
+        --run-cmd 'grep -q BUG_MARKER src/a.c' 2>&1)
+  assert_contains "$OUT" "v1.0=BAD" "正常判据：缺陷在的版本仍判 BAD"
+  assert_contains "$OUT" "v1.1=GOOD" "正常判据：已修复的版本仍判 GOOD"
+  assert_contains "$OUT" "FIX_VERSION=v1.1" "正常判据：仍能定位到修复版本"
+
+  # ④ 非法 --timeout 必须报错 —— 悄悄退回默认值比报错更难察觉
+  #    （用户以为设了 10 秒，实际跑满默认的 300 秒）
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.1 \
+        --run-cmd 'true' --timeout abc 2>&1); RC=$?
+  [ "$RC" -ne 0 ] && ok "非法 --timeout 报错退出（rc=${RC}）" \
+                  || bad "非法 --timeout 被静默接受"
+  assert_contains "$OUT" "timeout" "非法 --timeout 给出了原因"
+
+  # ⑤ verify.sh 的方法 A：所有提交都被跳过时**不能**报"方法 A 通过"
+  #    git 在全部跳过时输出 "The first 'bad' commit could be any of:"，
+  #    它同样含有 "first 'bad' commit" 字样 —— 会被朴素正则误匹配成
+  #    "成功定位到 first bad commit"。那是一个基于超时假象的假结论。
+  OUT=$(bash "$S/verify.sh" "$REPO" v1.1 --A v1.0 --B v1.1 \
+        --run-cmd 'sleep 300' --timeout 2 2>&1)
+  assert_not_contains "$OUT" "A=pass" "全部提交被跳过时方法 A 不报通过"
+  assert_contains "$OUT" "A=inconclusive" "全部提交被跳过时方法 A 判为 inconclusive"
+  assert_contains "$OUT" "所有提交都被跳过" "说明了为什么没能验证"
+
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
+# ============================================================================
 # 断言数基准校验（必须在所有场景跑完之后）
 #
 # 文档与 CHANGELOG 里的"多少条断言"必须与真实通过数一致 ——
