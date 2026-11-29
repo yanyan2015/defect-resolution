@@ -102,6 +102,182 @@ jobs:
           if (Test-Path -LiteralPath $target) { throw "uninstall did not remove the target" }
           Write-Host "uninstall works"
 
+      # 安装器的安全回归：危险目标必须被拒绝且**不能删除其中任何文件**。
+      # 这一条最重要 —— 卸载会对目标目录做递归删除，目标选错就是灾难性的。
+      - name: Installer safety regression
+        run: |
+          ./test/installer-safety.ps1
+          if ($LASTEXITCODE -ne 0) { throw "installer safety tests failed" }
+
+  node-cli:
+    name: Node.js CLI
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: CLI syntax check
+        run: node --check bin/cli.js
+
+      - name: CLI help works
+        run: node bin/cli.js --help
+
+      # 安装器只复制文件到 ~/.claude/skills —— 在 CI 里用临时 HOME 隔离，
+      # 免得污染 runner 的用户目录。
+      - name: Install / uninstall round trip
+        run: |
+          set -e
+          export HOME="$RUNNER_TEMP/fake-home"
+          export USERPROFILE="$RUNNER_TEMP/fake-home"
+          mkdir -p "$HOME"
+          node bin/cli.js install
+          test -f "$HOME/.claude/skills/defect-resolution/SKILL.md"
+          test -f "$HOME/.claude/skills/defect-resolution/.install-info.json"
+          node bin/cli.js uninstall
+          test ! -d "$HOME/.claude/skills/defect-resolution"
+          echo "install/uninstall round trip ok"
+
+      # 卸载必须只删本工具管理的目录 —— 目录里没有有效标记就不许删。
+      - name: Uninstall refuses unmanaged directories
+        run: |
+          set -e
+          export HOME="$RUNNER_TEMP/fake-home2"
+          export USERPROFILE="$RUNNER_TEMP/fake-home2"
+          D="$HOME/.claude/skills/defect-resolution"
+          mkdir -p "$D"
+          echo "user data" > "$D/user-data.txt"
+          if node bin/cli.js uninstall; then
+            echo "FAIL: uninstall deleted a directory it does not manage"
+            exit 1
+          fi
+          test -f "$D/user-data.txt"
+          echo "uninstall correctly refused an unmanaged directory"
+
+      # 多 harness 支持：探测、写入、幂等、保留用户内容、卸载只删自己写的段
+      - name: Multi-harness installer
+        run: |
+          set -e
+          export HOME="$RUNNER_TEMP/fake-home-mh"
+          export USERPROFILE="$RUNNER_TEMP/fake-home-mh"
+          mkdir -p "$HOME/.claude" "$HOME/.gemini" "$HOME/.codex"
+
+          node bin/cli.js list | grep -q 'Claude Code'
+          node bin/cli.js list | grep -q 'Codex CLI'
+          node bin/cli.js list | grep -q 'Gemini CLI'
+          node bin/cli.js list | grep -q 'Copilot'
+
+          node bin/cli.js install
+          test -f "$HOME/.codex/AGENTS.md"
+          test -f "$HOME/.gemini/GEMINI.md"
+          test ! -f "$HOME/.qwen/QWEN.md"      # 未探测到的不写
+
+          # 幂等 + 保留用户内容
+          printf '# user notes\n\nmy own rules\n' > "$HOME/.codex/AGENTS.md"
+          node bin/cli.js install --target=codex
+          grep -q 'my own rules' "$HOME/.codex/AGENTS.md"
+          test "$(grep -c 'defect-resolution:begin' "$HOME/.codex/AGENTS.md")" = "1"
+
+          # --target=all 写入全部
+          node bin/cli.js install --target=all
+          test -f "$HOME/.qwen/QWEN.md"
+          test -f "$HOME/.kimi-code/AGENTS.md"
+          test -f "$HOME/.dsh/AGENTS.md"
+          test -f "$HOME/.opencode/AGENTS.md"
+          test -f "$HOME/.hermes/AGENTS.md"
+
+          # 未知 harness 必须报错
+          if node bin/cli.js install --target=not-a-harness; then
+            echo "FAIL: unknown harness was accepted"
+            exit 1
+          fi
+
+          # 卸载：只删本工具写的段
+          node bin/cli.js uninstall
+          test ! -d "$HOME/.claude/skills/defect-resolution"
+          test -f "$HOME/.codex/AGENTS.md"
+          grep -q 'my own rules' "$HOME/.codex/AGENTS.md"
+          ! grep -q 'defect-resolution:begin' "$HOME/.codex/AGENTS.md"
+          echo "multi-harness installer ok"
+
+      # git / bash 的存在性检测必须真的工作 —— 拼字符串的写法在非 Windows 上
+      # 会把 "git --version" 当成可执行文件名，永远报"找不到命令"。
+      - name: Runtime dependency detection
+        run: |
+          set -e
+          export HOME="$RUNNER_TEMP/fake-home3"
+          export USERPROFILE="$RUNNER_TEMP/fake-home3"
+          mkdir -p "$HOME"
+          OUT=$(node bin/cli.js install 2>&1)
+          echo "$OUT"
+          if echo "$OUT" | grep -q '未找到 git'; then
+            echo "FAIL: git detection reported missing even though git is installed"
+            exit 1
+          fi
+          echo "git detection ok"
+
+  engines:
+    name: Node.js engines contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: package.json and plugin.json agree on version
+        run: |
+          set -e
+          PKG=$(node -p "require('./package.json').version")
+          PLG=$(node -p "require('./.claude-plugin/plugin.json').version")
+          if [ "$PKG" != "$PLG" ]; then
+            echo "version mismatch: package.json=$PKG plugin.json=$PLG"
+            exit 1
+          fi
+          echo "versions agree: $PKG"
+
+      # engines 声明的最低 Node 版本必须**真的**能跑这个包 ——
+      # 否则用户满足 engines 声明却装完就崩。
+      - name: Lowest supported Node version can run the CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: '16.7.0'
+        run: |
+          set -e
+          node --version
+          node --check bin/cli.js
+          export HOME="$RUNNER_TEMP/fake-home-engines"
+          export USERPROFILE="$RUNNER_TEMP/fake-home-engines"
+          mkdir -p "$HOME"
+          node bin/cli.js install
+          test -f "$HOME/.claude/skills/defect-resolution/SKILL.md"
+          node bin/cli.js uninstall
+          echo "lowest supported Node version works"
+
+      # engines 声明必须覆盖实际用到的 API：
+      # fs.cpSync 是 Node 16.7.0 引入的 —— 声明成 >=14 会在 Node 14 上直接崩。
+      - name: engines matches the APIs actually used
+        run: |
+          set -e
+          node -e '
+          const pkg = require("./package.json");
+          const fs = require("fs");
+          const min = pkg.engines.node;
+          if (!/^>=\s*16\.7/.test(min)) {
+            console.error(`engines.node is "${min}" but bin/cli.js uses fs.cpSync (Node 16.7.0+)`);
+            process.exit(1);
+          }
+          if (typeof fs.cpSync !== "function") {
+            console.error("fs.cpSync is unavailable on this Node version");
+            process.exit(1);
+          }
+          console.log(`engines.node "${min}" is consistent with fs.cpSync`);
+          '
+
   self-check:
     name: Repository self-check
     runs-on: ubuntu-latest
@@ -115,7 +291,9 @@ jobs:
         run: |
           for f in README.md README_EN.md DESIGN.md SECURITY.md CONTRIBUTING.md \
                    CODE_OF_CONDUCT.md CHANGELOG.md LICENSE \
-                   SKILL.md .claude-plugin/plugin.json; do
+                   SKILL.md .claude-plugin/plugin.json package.json \
+                   install.ps1 bin/cli.js bin/harnesses.js scripts/report.sh \
+                   test/run-tests.sh test/installer-safety.ps1 test/assertion-count.txt; do
             [ -f "$f" ] || { echo "MISSING: $f"; exit 1; }
           done
           echo "all required files present"
@@ -140,7 +318,49 @@ jobs:
           grep -q 'WITHOUT WARRANTY OF ANY KIND' LICENSE || { echo "LICENSE body incomplete"; exit 1; }
           echo "license ok"
 
+      - name: Shell scripts have LF line endings
+        run: |
+          # CRLF 会让 Linux 上的 bash 报 `bad interpreter`，
+          # 也会让 shellcheck 报 SC1017。.gitattributes 保证入库是 LF，
+          # 这里再验一次，防止有人手工提交了 CRLF 的文件。
+          #
+          # 用 python 而不是 grep -U：GNU grep 与 BSD grep 对 -U 的支持不一致，
+          # 容易在不同平台上给出不同结果（假阴性）。
+          python3 - <<'PYEOF'
+          import glob, sys
+          bad = []
+          for f in glob.glob('scripts/*.sh') + glob.glob('scripts/*.py') + ['test/run-tests.sh']:
+              data = open(f, 'rb').read()
+              if b'\r\n' in data:
+                  bad.append(f)
+          if bad:
+              print('CRLF line endings found in:')
+              for f in bad:
+                  print('  ' + f)
+              sys.exit(1)
+          print('line endings ok')
+          PYEOF
+
+      - name: Python compiles
+        run: |
+          python3 -m py_compile scripts/extract_symbols.py
+          rm -rf scripts/__pycache__
+          echo "python ok"
+
       - name: No stray artifacts
         run: |
           find . -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store' | grep . && {
             echo "stray build artifacts found"; exit 1; } || echo "clean"
+
+      # 回归测试不允许留下任何残留文件（临时仓库、worktree、产物）
+      - name: Tests leave no residue
+        run: |
+          set -e
+          bash test/run-tests.sh
+          # 测试跑完后仓库里不该多出任何东西
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "tests left residue:"
+            git status --porcelain
+            exit 1
+          fi
+          echo "no residue"

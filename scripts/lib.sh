@@ -95,6 +95,17 @@ short_sha() { git -C "$1" rev-parse --short "$2" 2>/dev/null; }
 # 日期语义：用 **tag 的 creatordate**（打标签的时间），不是 commit 的 author
 # date —— cherry-pick / backport 会保留原 author date，用它排序会把多年前的
 # backport 排错位。
+#
+# 【分支感知】—— 一个 commit 可能同时被 main 与 stable-1.0 两条发布线包含，
+# 而 stable-1.0 的 tag creatordate 可能比 main 的还早（backport 常常晚打 tag）。
+# 单纯按 creatordate 排序会把两个**不同发布线**的版本混成一串，
+# 于是"上一个版本"可能取到另一条分支上的 tag —— 给出完全错误的升级建议。
+#
+# 因此这里的顺序一律由 **Git 提交拓扑**决定：
+#   1. 先确定"发布线"（release line）：以修复 commit 所在的 first-parent 链为骨架；
+#   2. 同一条发布线内的 tag 用祖先关系排序（祖先 = 更早），不用时间；
+#   3. 不同发布线之间**不做**先后比较 —— 各自独立给出版本归属。
+# 无法唯一判断时输出 ambiguous，而不是猜一个。
 # ---------------------------------------------------------------------------
 
 # 输出所有 tag（名字 + commit），按 tag 的 creatordate 从旧到新
@@ -112,48 +123,306 @@ tag_contains() {
   git -C "$repo" merge-base --is-ancestor "$sha" "$tcommit" 2>/dev/null
 }
 
-# 首个包含该 commit 的发布版本。
-# 输出三个全局变量（输出契约 —— 调用方 inspect.sh / collect.sh 读取，shellcheck 看不到跨文件使用）：
-#   FIRST_CONTAINING_TAG   —— tag 名（无 tag 时为空）
+# --- 发布线（release line）建模 ------------------------------------------------
+#
+# 概念：一个"发布线" = 从某个 tag 出发，沿 **first-parent 链**追溯所经过的 tag 序列。
+# 主线（main/master）与各维护分支（stable-X.Y）通常是不同的发布线。
+#
+# 实现要点：
+#   * `git log --first-parent --simplify-by-decoration <tip>` 列出 first-parent 链上
+#     所有"带装饰"的提交（tag / branch），并**保持拓扑顺序**（新→旧）。
+#     这就是一条发布线上的 tag 序列 —— 完全不依赖时间戳。
+#   * 但 `%D` 里 tag 名与 branch 名混在一起，且用 ", " 分隔 —— tag 名本身含逗号
+#     或空格时无法安全切分。所以改用 `--format='%H'` 拿到 commit，
+#     再用 `git tag --points-at <commit>` 反查该 commit 上的 tag（git 支持
+#     附注 tag 的 --points-at，结果可靠）。
+#   * 所有 tag 列表一律走**文件**（每行一个 tag），不用空格分隔的字符串 ——
+#     tag 名允许含空格与通配符。
+
+# 临时工作目录（供 lib.sh 内部的中间文件使用）
+DR_TMP=""
+dr_tmpdir() {
+  if [ -z "$DR_TMP" ] || [ ! -d "$DR_TMP" ]; then
+    DR_TMP=$(mktemp -d 2>/dev/null) || DR_TMP="${TMPDIR:-/tmp}/dr-lib-$$-$RANDOM"
+    mkdir -p "$DR_TMP"
+  fi
+  printf '%s\n' "$DR_TMP"
+}
+
+# 取 tag 指向的 commit（附注 tag 要解引用到 ^{commit}）
+tag_commit() {
+  local repo="$1" tag="$2"
+  git -C "$repo" rev-parse --verify --quiet "${tag}^{commit}" 2>/dev/null
+}
+
+# tag 的 creatordate（YYYY-MM-DD）—— 用 tag 对象自身的日期，不看 commit 的 author date
+tag_date() {
+  local repo="$1" tag="$2"
+  git -C "$repo" for-each-ref --format='%(creatordate:short)' "refs/tags/$tag" 2>/dev/null
+}
+
+# 判断两个 tag 是否在**同一条发布线**上。
+#
+# 同线 = 两者的 commit 在同一条 first-parent 链上（互为祖先）。
+# 异线 = 各自在不同分支上（互不为祖先）。
+# 用 first-parent 链判定，避免 merge 把两条线错误地连起来。
+same_release_line() {
+  local repo="$1" tag_a="$2" tag_b="$3"
+  local ca cb
+  ca=$(tag_commit "$repo" "$tag_a") || return 1
+  cb=$(tag_commit "$repo" "$tag_b") || return 1
+  [ -n "$ca" ] && [ -n "$cb" ] || return 1
+  git -C "$repo" merge-base --is-ancestor "$ca" "$cb" 2>/dev/null && return 0
+  git -C "$repo" merge-base --is-ancestor "$cb" "$ca" 2>/dev/null && return 0
+  return 1
+}
+
+# 生成一条发布线上的 tag 列表（新→旧，拓扑序），写入文件 $2。
+#
+# tip：发布线的末端（通常是该线上最新的 tag 的 commit）
+# 用 `git log --first-parent --simplify-by-decoration` 拿到 first-parent 链上的
+# 装饰点，再对每个 commit 用 `git tag --points-at` 反查 tag 名。
+release_line_tags() {
+  local repo="$1" tip="$2" out="$3"
+  : > "$out"
+  [ -n "$tip" ] || return 0
+  local c
+  while read -r c; do
+    [ -n "$c" ] || continue
+    local tg
+    while read -r tg; do
+      [ -n "$tg" ] || continue
+      printf '%s\n' "$tg" >> "$out"
+    done < <(git -C "$repo" tag --points-at "$c" 2>/dev/null)
+  done < <(git -C "$repo" log --first-parent --simplify-by-decoration \
+             --format='%H' "$tip" 2>/dev/null)
+  return 0
+}
+
+# --- 版本归属主入口 -----------------------------------------------------------
+#
+# 输出全局变量（输出契约 —— 调用方 inspect.sh / collect.sh / verify.sh 读取）：
+#   FIRST_CONTAINING_TAG   —— 主发布线上首次包含该修复的 tag（无则空）
 #   FIRST_CONTAINING_DATE  —— 该 tag 的 creatordate（YYYY-MM-DD）
-#   ALSO_CONTAINING_TAGS   —— 其它也包含它的 tag（逗号分隔）
+#   ALSO_CONTAINING_TAGS   —— 其它发布线上也包含它的 tag（逗号分隔）
+#   PREVIOUS_TAG           —— 同一发布线上、修复之前的最近一个 tag
+#   RELEASE_LINES          —— 全部发布线的归属描述（多行）
+#   AMBIGUOUS_LINES        —— 存在多条发布线时的歧义标记（yes/no）
+#   BRANCHES_CONTAINING    —— 包含该修复的分支（逗号分隔）
 FIRST_CONTAINING_TAG=""
 FIRST_CONTAINING_DATE=""
 ALSO_CONTAINING_TAGS=""
-# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/collect.sh）跨文件读取
-first_containing_tag() {
+PREVIOUS_TAG=""
+RELEASE_LINES=""
+AMBIGUOUS_LINES="no"
+BRANCHES_CONTAINING=""
+# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/collect.sh/verify.sh）跨文件读取
+version_attribution() {
   local repo="$1" sha="$2"
   FIRST_CONTAINING_TAG=""
   FIRST_CONTAINING_DATE=""
   ALSO_CONTAINING_TAGS=""
-  # git tag --contains 本身就是"包含该 commit 的 tag"列表；
-  # --sort=creatordate 让最早的发布版本排最前 —— 一次调用替代逐 tag 循环。
-  local first=1 tag
+  PREVIOUS_TAG=""
+  RELEASE_LINES=""
+  AMBIGUOUS_LINES="no"
+  BRANCHES_CONTAINING=""
+
+  local tmp
+  tmp=$(dr_tmpdir)
+  local contains_file="$tmp/contains.txt"
+  : > "$contains_file"
+
+  # 包含该修复的**全部** tag（不分发布线）
+  local tag
   while read -r tag; do
     [ -n "$tag" ] || continue
-    if [ "$first" = "1" ]; then
-      FIRST_CONTAINING_TAG="$tag"
-      FIRST_CONTAINING_DATE=$(git -C "$repo" for-each-ref \
-        --format='%(creatordate:short)' "refs/tags/$tag" 2>/dev/null)
-      first=0
-    else
-      ALSO_CONTAINING_TAGS="${ALSO_CONTAINING_TAGS:+$ALSO_CONTAINING_TAGS, }$tag"
+    if tag_contains "$repo" "$tag" "$sha"; then
+      printf '%s\n' "$tag" >> "$contains_file"
     fi
-  done < <(git -C "$repo" tag --contains "$sha" --sort=creatordate 2>/dev/null)
+  done < <(git -C "$repo" tag --contains "$sha" 2>/dev/null)
+
+  if [ ! -s "$contains_file" ]; then
+    return 0
+  fi
+
+  # 包含该修复的分支
+  BRANCHES_CONTAINING=$(git -C "$repo" branch -a --contains "$sha" 2>/dev/null \
+    | sed 's/^[* ] *//' | grep -v '^$' | tr '\n' ',' | sed 's/,$//' || true)
+
+  # --- 把 tag 分组到发布线 ---------------------------------------------------
+  # 判据：两个 tag 同线 ⟺ 互为祖先（同一条 first-parent 链）。
+  # 算法：以第一个未被归组的 tag 为基准，把与它同线的 tag 收进一组，重复。
+  # 每组存一个独立文件（group_1.txt、group_2.txt…）—— tag 名允许含空格与
+  # 换行之外的任意字符，用文件分隔比用空白符分隔安全。
+  local remaining="$tmp/remaining.txt"
+  cp "$contains_file" "$remaining"
+  local guard=0 ngroups=0
+  while [ -s "$remaining" ]; do
+    guard=$((guard+1))
+    [ "$guard" -gt 100 ] && break     # 防御：异常仓库不陷入无限循环
+    local base=""
+    base=$(head -1 "$remaining")
+    [ -n "$base" ] || break
+    ngroups=$((ngroups+1))
+    local group_file="$tmp/group_$ngroups.txt"
+    local rest_file="$tmp/rest_$ngroups.txt"
+    : > "$group_file"; : > "$rest_file"
+    local t
+    while read -r t; do
+      [ -n "$t" ] || continue
+      if [ "$t" = "$base" ] || same_release_line "$repo" "$base" "$t"; then
+        printf '%s\n' "$t" >> "$group_file"
+      else
+        printf '%s\n' "$t" >> "$rest_file"
+      fi
+    done < "$remaining"
+    cp "$rest_file" "$remaining"
+  done
+
+  # --- 每条发布线独立给出归属 ------------------------------------------------
+  local nlines=0
+  local seq_file="$tmp/seq.txt"
+  local filt_file="$tmp/filt.txt"
+  local gi=1
+  while [ "$gi" -le "$ngroups" ]; do
+    local line_file="$tmp/group_$gi.txt"
+    gi=$((gi+1))
+    [ -s "$line_file" ] || continue
+    nlines=$((nlines+1))
+
+    # 线内按 first-parent 拓扑排序（新→旧）：
+    # 取组内最新的 tag 作为 tip（拓扑上最靠后的那个），
+    # 然后沿它的 first-parent 链拿到整条发布线的 tag 序列。
+    # "最新"= 不被组内其它 tag 包含的那个。
+    local tip="" newest="" t2 tc
+    while read -r t2; do
+      [ -n "$t2" ] || continue
+      tc=$(tag_commit "$repo" "$t2") || continue
+      local is_newest=1 other
+      while read -r other; do
+        [ -n "$other" ] || continue
+        [ "$other" = "$t2" ] && continue
+        local oc
+        oc=$(tag_commit "$repo" "$other") || continue
+        # other 是 t2 的后代 → other 更新，t2 不是最新的
+        if git -C "$repo" merge-base --is-ancestor "$tc" "$oc" 2>/dev/null; then
+          is_newest=0; break
+        fi
+      done < "$line_file"
+      if [ "$is_newest" = "1" ]; then newest="$t2"; break; fi
+    done < "$line_file"
+    tip=$(tag_commit "$repo" "$newest")
+
+    release_line_tags "$repo" "$tip" "$seq_file"
+
+    # seq 是整条 first-parent 链上的 tag（新→旧），可能含不属于本发布线的 tag。
+    # 过滤出与本组同线的 tag，保持拓扑顺序。
+    : > "$filt_file"
+    local t3
+    while read -r t3; do
+      [ -n "$t3" ] || continue
+      if same_release_line "$repo" "$t3" "$newest" 2>/dev/null; then
+        printf '%s\n' "$t3" >> "$filt_file"
+      fi
+    done < "$seq_file"
+    if [ ! -s "$filt_file" ]; then
+      # 退化：用组内 tag（组内必然两两同线）
+      cp "$line_file" "$filt_file"
+    fi
+
+    # 线内：按拓扑序（新→旧）找出**最后一个**包含 fix 的 tag。
+    #
+    # 关键：序列是"新→旧"，所以越靠后 = 越早。**最后**一个包含 fix 的 tag
+    # 才是"首次包含该修复的发布版本"（最早的含修复版本）。
+    # 取第一个会得到"最新的含修复版本" —— 那是错的（修复在中间版本时会取到末尾版本）。
+    #
+    # "上一个仍含缺陷的版本" = 在**首次含修复版本**之前的那个 tag。
+    # 由于序列是"新→旧"，"之前"= 更靠后（序列里 index 更大的那个）。
+    # 用两遍扫描实现：
+    #   第一遍：定位 first（含 fix 的最后一个 tag）的位置；
+    #   第二遍：从 first 往后找第一个**不含** fix 的 tag = 上一个含缺陷版本。
+    local first="" first_idx=-1 idx=0
+    while read -r t3; do
+      [ -n "$t3" ] || continue
+      tc=$(tag_commit "$repo" "$t3") || continue
+      if git -C "$repo" merge-base --is-ancestor "$sha" "$tc" 2>/dev/null; then
+        first="$t3"; first_idx=$idx
+      fi
+      idx=$((idx+1))
+    done < "$filt_file"
+
+    local prev=""
+    if [ "$first_idx" -ge 0 ]; then
+      idx=0
+      while read -r t3; do
+        [ -n "$t3" ] || continue
+        if [ "$idx" -gt "$first_idx" ]; then
+          tc=$(tag_commit "$repo" "$t3") || { idx=$((idx+1)); continue; }
+          if ! git -C "$repo" merge-base --is-ancestor "$sha" "$tc" 2>/dev/null; then
+            prev="$t3"
+            break
+          fi
+        fi
+        idx=$((idx+1))
+      done < "$filt_file"
+    fi
+
+    local date=""
+    [ -n "$first" ] && date=$(tag_date "$repo" "$first")
+
+    RELEASE_LINES="${RELEASE_LINES}发布线 $nlines: 修复版本=${first:-(尚未进入任何发布标签)}  上一个含缺陷版本=${prev:-(无)}
+"
+
+    if [ "$nlines" = "1" ]; then
+      FIRST_CONTAINING_TAG="$first"
+      FIRST_CONTAINING_DATE="$date"
+      PREVIOUS_TAG="$prev"
+    else
+      AMBIGUOUS_LINES="yes"
+      # 多条发布线：优先取位于默认分支（main/master）的那条作为主发布线；
+      # 其余的进 ALSO_CONTAINING_TAGS —— 但绝不把不同发布线的版本混用。
+      local is_default=0
+      case "$BRANCHES_CONTAINING" in
+        *main*|*master*) is_default=1 ;;
+      esac
+      if [ "$is_default" = "1" ] && [ -z "$FIRST_CONTAINING_TAG" ]; then
+        FIRST_CONTAINING_TAG="$first"
+        FIRST_CONTAINING_DATE="$date"
+        PREVIOUS_TAG="$prev"
+      elif [ -n "$first" ]; then
+        ALSO_CONTAINING_TAGS="${ALSO_CONTAINING_TAGS:+$ALSO_CONTAINING_TAGS, }$first"
+      fi
+    fi
+  done
+
+  # 若主发布线仍为空（例如修复只在维护分支），退回取第一条线的结果，
+  # 但 AMBIGUOUS_LINES 已标记为 yes —— 调用方据此提示"存在多条发布线"。
+  if [ -z "$FIRST_CONTAINING_TAG" ] && [ -n "$RELEASE_LINES" ]; then
+    local fl
+    fl=$(printf '%s' "$RELEASE_LINES" | head -1 | sed 's/.*修复版本=\([^ ]*\).*/\1/')
+    if [ -n "$fl" ] && [ "$fl" != "(尚未进入任何发布标签)" ]; then
+      FIRST_CONTAINING_TAG="$fl"
+      FIRST_CONTAINING_DATE=$(tag_date "$repo" "$fl")
+      local pl
+      pl=$(printf '%s' "$RELEASE_LINES" | head -1 | sed 's/.*上一个含缺陷版本=\([^ ]*\).*/\1/')
+      [ "$pl" != "(无)" ] && PREVIOUS_TAG="$pl"
+    fi
+  fi
   return 0
 }
 
-# 上一个已发布的版本（不含该 commit 的 tag 中，最新的那个）
-# —— 用于回答"上个版本就有这问题"（用户该升到哪之前）。
-PREVIOUS_TAG=""
-# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh）跨文件读取
+# 兼容旧调用点：只算"首次包含的 tag"（内部走新的分支感知实现）
+# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/collect.sh/verify.sh）跨文件读取
+first_containing_tag() {
+  local repo="$1" sha="$2"
+  version_attribution "$repo" "$sha"
+}
+
+# 兼容旧调用点：算"上一个仍含缺陷的版本"（与首次包含同一条发布线）
+# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/verify.sh）跨文件读取
 previous_tag() {
   local repo="$1" sha="$2"
-  PREVIOUS_TAG=""
-  # 不包含该 commit 的 tag 里，取 creatordate 最新的。
-  # git tag --no-contains + --sort=-creatordate：第一条即最新。
-  PREVIOUS_TAG=$(git -C "$repo" tag --no-contains "$sha" --sort=-creatordate 2>/dev/null | head -1)
-  return 0
+  version_attribution "$repo" "$sha"
 }
 
 subject_of() { git -C "$1" log -1 --format=%s "$2" 2>/dev/null; }

@@ -8,11 +8,30 @@
 </p>
 
 <p align="center">
+  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/git-2.20%2B-F05032?style=flat-square&logo=git&logoColor=white" alt="Git 2.20+" />
   <img src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.8+" />
-  <img src="https://img.shields.io/badge/shell-bash-4.0%2B-4EAA25?style=flat-square&logo=gnu-bash&logoColor=white" alt="Bash 4+" />
-  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-471717?style=flat-square" alt="Cross platform" />
+  <img src="https://img.shields.io/badge/shell-Bash%203.2%2B-4EAA25?style=flat-square" alt="Bash 3.2+" />
+  <img src="https://img.shields.io/badge/node-16.7%2B-5FA04E?style=flat-square&logo=node.js&logoColor=white" alt="Node 16.7+" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-supported-0078D4?style=flat-square" alt="Windows supported" />
+  <img src="https://img.shields.io/badge/macOS-supported-000000?style=flat-square" alt="macOS supported" />
+  <img src="https://img.shields.io/badge/Linux-supported-FCC624?style=flat-square" alt="Linux supported" />
+</p>
+
+<p align="center">
+  <a href="#安装"><img src="https://img.shields.io/badge/Claude%20Code-supported-D97757?style=flat-square" alt="Claude Code supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/Codex-supported-000000?style=flat-square" alt="Codex supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/Gemini-supported-4285F4?style=flat-square" alt="Gemini supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/GitHub%20Copilot-supported-24292F?style=flat-square" alt="GitHub Copilot supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/Qwen%20Code-supported-615CED?style=flat-square" alt="Qwen Code supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/Kimi%20Code-supported-111111?style=flat-square" alt="Kimi Code supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/DeepSeek%20Harness-supported-4D6BFE?style=flat-square" alt="DeepSeek Harness supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/OpenCode-supported-141414?style=flat-square" alt="opencode supported" /></a>
+  <a href="#安装"><img src="https://img.shields.io/badge/Hermes%20Agent-supported-7C3AED?style=flat-square" alt="Hermes Agent supported" /></a>
 </p>
 
 <p align="center">
@@ -54,6 +73,49 @@ defect-resolution uninstall
 安装器把 skill 文件复制到 `~/.claude/skills/defect-resolution`，并检查 `git` / `bash`
 是否可用（只提示，不联网、不改 PATH）。重启 Claude Code 后生效。
 
+> npm 安装器需要 **Node.js 16.7+**（用到 `fs.cpSync`）。
+> 卸载时只会删除带有效安装标记的目录 —— 目录里的用户数据不会被误删。
+
+> npm 包尚未发布时（registry 里查不到该包名），直接从 GitHub 装：
+> `git clone https://github.com/yanyan2015/defect-resolution.git ~/.claude/skills/defect-resolution`
+
+</details>
+
+<details>
+<summary><b>其它 agent：Codex / Gemini / Copilot / Qwen / Kimi / DeepSeek / opencode / Hermes</b></summary>
+
+本工具是一个 **skill**（一份 markdown + 一组脚本），不是 MCP server。
+接入方式是**文件**：skill 目录 + 各 agent 的指令文件，不写进程配置。
+
+```bash
+# 自动探测本机装了哪些 agent
+npx @yanyan2015/defect-resolution install
+
+# 全部安装
+npx @yanyan2015/defect-resolution install --target=all
+
+# 指定 agent
+npx @yanyan2015/defect-resolution install --target=codex,gemini
+
+# 看支持哪些、落点在哪
+npx @yanyan2015/defect-resolution list
+```
+
+| Harness | `--target` id | 落点 |
+|---|---|---|
+| Claude Code | `claude` | `~/.claude/skills/defect-resolution` + `~/.claude/CLAUDE.md` |
+| Codex CLI | `codex` | `~/.codex/AGENTS.md` |
+| Gemini CLI | `gemini` | `~/.gemini/GEMINI.md` |
+| Qwen Code | `qwen` | `~/.qwen/QWEN.md` |
+| Kimi Code | `kimi` | `~/.kimi-code/AGENTS.md` |
+| DeepSeek Harness | `dsh` | `~/.dsh/AGENTS.md` |
+| opencode | `opencode` | `~/.opencode/AGENTS.md` |
+| Hermes Agent | `hermes` | `~/.hermes/AGENTS.md` |
+| GitHub Copilot | `copilot` | 当前项目的 `.github/copilot-instructions.md`（**没有全局位置**，需显式 `--target=copilot`） |
+
+指令文件里的内容用 `<!-- defect-resolution:begin/end -->` 包起来：
+**重复安装不会重复追加**；**卸载只移除这一段**，你在同一文件里写的其它内容原样保留。
+
 </details>
 
 <details>
@@ -78,6 +140,21 @@ Python 是可选的，只影响 `extract_symbols.py` 符号抽取器。
 
 > ⚠️ 执行策略：若提示"禁止运行脚本"，先执行
 > `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`
+
+**目标目录的安全限制**：`-Target` 可控，而卸载会对它做递归删除，所以安装与卸载
+**都**会先校验目标路径。以下目标一律**拒绝**（硬失败，不做任何改动）：
+
+| 目标 | 结果 |
+|---|---|
+| 磁盘根目录（`C:\`） | ❌ 拒绝 |
+| 用户主目录本身 | ❌ 拒绝 |
+| Windows 系统目录 / `Program Files` / `ProgramData` | ❌ 拒绝 |
+| 源码仓库本身 / 其父目录 / 其内部目录 | ❌ 拒绝 |
+| 通过符号链接或 Junction 绕过的上述路径 | ❌ 拒绝 |
+
+卸载还有第二道防线：目标目录里必须存在**有效的** `.install-info.json`，
+否则**不删**，只提示 —— 不会因为"目录里有个同名文件"就把你的数据删掉。
+`PATH` 只移除**本工具自己添加**的那一条，用户自己配的保留。
 
 </details>
 
@@ -109,7 +186,7 @@ git clone https://github.com/yanyan2015/defect-resolution.git ~/.claude/skills/d
 
 ### 使用
 
-装好之后直接说：
+装好之后直接说人话：
 
 ```text
 帮我确认这个 bug 是在哪个版本、哪次提交修好的：
@@ -237,9 +314,20 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 
 **先定版本，再定提交。** 用户问的是"哪个版本修好的"，而发布版本序列是**离散的、可逐个检查的** —— 这是一个天然的粗筛粒度。先在版本维度上找到"bug 消失"的第一个版本，再在那个更窄的区间里做提交级取证。区间常常从几百个提交缩到个位数。
 
+**版本归属按拓扑，不按时间戳。** 一个修复可能被 `main` 和 `X.Y-stable` 两条发布线
+各自包含（backport），而 backport 的 tag 往往**打得更晚**。按时间戳排序会把两条线
+混成一串，于是"上一个版本"可能取到另一条分支上的 tag —— 给 stable 用户建议
+"升级到 v2.0.0"（一个只在 main 上存在的版本）。工具按 **first-parent 拓扑链**
+把 tag 分组成发布线，线内用祖先关系定序；存在多条发布线时**分别**给出归属并
+标记歧义，绝不跨线比较版本号。
+
 **行漂移免疫。** 报错里的行号属于**问题版本**；修复版本因为插入/删除行会整体位移。所以 blame 判定用**内容锚定**而不是行号筛选：把报错区的行内容逐行在修复版本里定位，得到锚定区间，再看区间内哪些行的归属提交落在候选范围内。这同时覆盖"改写报错行"和"在报错行前插入守卫"两种修复形态。
 
 **证据加权而非计数。** 命中"已修复代码的原文行"（权重 5）远强于命中"同目录下另一个文件被改过"（权重 1）。排序反映的是证据强度，不是出现次数。
+
+**无法判断就说无法判断。** 判据命令因环境问题失败、文件被重命名读不出来、
+多条发布线无法确定用哪条 —— 工具输出 `UNKNOWN` 或歧义标记，**不猜**。
+一个基于环境故障的"已修复"结论比没有结论更糟糕。
 
 **验证是硬性的。** 阶段 4 至少两种方法交叉验证，跑不了就明说"无法验证"并降级可信度 —— 不用推测填空。
 
@@ -255,7 +343,7 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 | 问题代码路径 | ✅ | `文件[:函数][:行范围]` | — |
 | 仓库 | ✅ | **本地目录**（开源仓库副本 / 私有项目）或 `https://…/owner/repo.git` | — |
 | 问题版本 | 强烈建议 | tag / branch / commit / 本地 HEAD | 取修复 commit 的父提交 |
-| 修复版本 | 建议 | tag / branch / commit | 见下方降级链 |
+| 修复版本 | 建议 | tag / branch / commit | **可以不给** —— 省略或写 `-` 表示"不清楚是否已修复"，按仓库最新代码处理（见下方降级链） |
 | 已修复代码 | 选填 | (a) 可解析的版本引用 (b) 文本片段 (c) 两者 | 见下方降级链 |
 | 复现命令 | 选填 | 一行能在"坏"版本失败、在"好"版本成功的命令 → 使真实 `git bisect run` 可用 | 只做静态验证，可信度封顶「中」 |
 
@@ -295,7 +383,7 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 
 ## 脚本参考
 
-skill 自带 6 个取证脚本，都可以直接单独调用。
+skill 自带 8 个取证脚本，都可以直接单独调用。
 
 | 脚本 | 用途 | 关键选项 |
 |---|---|---|
@@ -305,7 +393,23 @@ skill 自带 6 个取证脚本，都可以直接单独调用。
 | `extract_symbols.py` | 阶段 2：符号/关键词抽取 | `--kind syms\|greps\|paths` |
 | `collect.sh` | 阶段 2：六通道取证 | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` |
 | `inspect.sh` | 阶段 3：候选语义卡片 + 版本归属 | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` |
+| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--keep` |
+| `report.sh` | 最新版仍未修复时：社区 issue 草稿 / 修改建议 | 由 `version_bisect.sh` 自动调用，一般不直接执行 |
+
+**判据三态约定**（`version_bisect.sh` 与 `verify.sh` 完全一致）：
+
+| 退出码 | 判定 | 含义 |
+|:---:|---|---|
+| `0` | BAD | 缺陷仍然存在 |
+| `1` | GOOD | 缺陷已经消失 |
+| `125` | UNKNOWN | 显式跳过：该版本无法判断 |
+| 其它 | UNKNOWN | 非预期退出码 —— **不能**当成已修复 |
+
+> `make` 因缺编译器而返回 127 会被判成 UNKNOWN，而不是"这个版本修好了"。
+> 宁可说"无法判断"，也不能给一个基于环境故障的假结论。
+>
+> ⚠ `--run-cmd` 会**执行用户提供的 shell 命令**（在临时 worktree 里）。
+> 只对信任的仓库使用。
 
 `collect.sh` 的输出是**加权证据表**，机器可读行格式：
 
@@ -380,6 +484,35 @@ bash "$S/verify.sh" <repo> <candidate> --A v1.0.1 --B v1.1.0 \
 - 只问某行代码是谁写的（`git blame` 一句话的事）
 - 修复 commit 已经知道了，只需要解释代码
 - 代码评审、常规 git 操作
+
+---
+
+## 不知道修复版本？最新版还没修好？
+
+用户常常**只知道坏版本**（"v1.0.0 上有这个错"），不知道后来有没有修。
+这时把修复版本省略或写成 `-`，脚本按**仓库最新代码**处理：
+
+```bash
+bash "$S/version_bisect.sh" <repo> v1.0.0 --path src/foo.c --contains 'strcpy(buf, s);'
+# 或显式写成 -
+bash "$S/version_bisect.sh" <repo> v1.0.0 - --path src/foo.c --contains 'strcpy(buf, s);'
+```
+
+脚本会**额外**对最新代码单独判一次（最新代码上可能没有 tag，只看版本序列
+推不出最新版的状态），输出 `LATEST_STATUS=BAD|GOOD|UNKNOWN` 与 `LATEST_COMMIT`。
+
+**若最新代码上问题仍然存在**，自动生成下一步（`scripts/report.sh`）：
+
+| 仓库 | 输出 |
+|---|---|
+| **开源项目** | 可直接粘贴的**社区 issue 草稿**：问题描述、影响版本、复现步骤（就是判据命令）、期望行为；附提 issue 入口，并提醒**先搜重**避免重复提单 |
+| **私有 / 本地项目** | **修改建议草稿**：可疑代码位置、需要核对的点、修复方向、必须补的回归测试、开发人员的核对清单 |
+
+> ⚠ **只生成草稿，不发送任何东西。** 没有网络调用、不读凭据、不打开浏览器。
+> issue 要你确认后自己粘贴出去；修改建议交给开发人员评估。
+> 修复建议**不是已经验证过的补丁** —— 没构建过、没跑过测试。
+
+机器可读出口：`REPORT_KIND=upstream-issue|fix-suggestion`、`REPORT_DRAFT_ONLY=yes`、`ISSUE_URL=...`。
 
 ---
 

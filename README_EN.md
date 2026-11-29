@@ -8,11 +8,30 @@
 </p>
 
 <p align="center">
+  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/git-2.20%2B-F05032?style=flat-square&logo=git&logoColor=white" alt="Git 2.20+" />
   <img src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.8+" />
-  <img src="https://img.shields.io/badge/shell-bash-4.0%2B-4EAA25?style=flat-square&logo=gnu-bash&logoColor=white" alt="Bash 4+" />
-  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-471717?style=flat-square" alt="Cross platform" />
+  <img src="https://img.shields.io/badge/shell-Bash%203.2%2B-4EAA25?style=flat-square" alt="Bash 3.2+" />
+  <img src="https://img.shields.io/badge/node-16.7%2B-5FA04E?style=flat-square&logo=node.js&logoColor=white" alt="Node 16.7+" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-supported-0078D4?style=flat-square" alt="Windows supported" />
+  <img src="https://img.shields.io/badge/macOS-supported-000000?style=flat-square" alt="macOS supported" />
+  <img src="https://img.shields.io/badge/Linux-supported-FCC624?style=flat-square" alt="Linux supported" />
+</p>
+
+<p align="center">
+  <a href="#installation"><img src="https://img.shields.io/badge/Claude%20Code-supported-D97757?style=flat-square" alt="Claude Code supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Codex-supported-000000?style=flat-square" alt="Codex supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Gemini-supported-4285F4?style=flat-square" alt="Gemini supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/GitHub%20Copilot-supported-24292F?style=flat-square" alt="GitHub Copilot supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Qwen%20Code-supported-615CED?style=flat-square" alt="Qwen Code supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Kimi%20Code-supported-111111?style=flat-square" alt="Kimi Code supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/DeepSeek%20Harness-supported-4D6BFE?style=flat-square" alt="DeepSeek Harness supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/OpenCode-supported-141414?style=flat-square" alt="opencode supported" /></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Hermes%20Agent-supported-7C3AED?style=flat-square" alt="Hermes Agent supported" /></a>
 </p>
 
 <p align="center">
@@ -55,6 +74,53 @@ The installer copies the skill files into `~/.claude/skills/defect-resolution` a
 checks that `git` / `bash` are available (advisory only — no network, no PATH
 changes). Takes effect after restarting Claude Code.
 
+> The npm installer needs **Node.js 16.7+** (it uses `fs.cpSync`).
+> Uninstall only removes directories carrying a valid install marker — user data
+> in that directory is never deleted by accident.
+
+> If the package isn't published yet (the registry returns 404), install straight
+> from GitHub:
+> `git clone https://github.com/yanyan2015/defect-resolution.git ~/.claude/skills/defect-resolution`
+
+</details>
+
+<details>
+<summary><b>Other agents: Codex / Gemini / Copilot / Qwen / Kimi / DeepSeek / opencode / Hermes</b></summary>
+
+This tool is a **skill** (a markdown file plus a set of scripts), not an MCP
+server. Integration is **file-based**: a skill directory plus each agent's
+instruction file. No process config is written.
+
+```bash
+# auto-detect which agents are installed on this machine
+npx @yanyan2015/defect-resolution install
+
+# install for all of them
+npx @yanyan2015/defect-resolution install --target=all
+
+# pick specific agents
+npx @yanyan2015/defect-resolution install --target=codex,gemini
+
+# see what's supported and where it lands
+npx @yanyan2015/defect-resolution list
+```
+
+| Harness | `--target` id | Where it goes |
+|---|---|---|
+| Claude Code | `claude` | `~/.claude/skills/defect-resolution` + `~/.claude/CLAUDE.md` |
+| Codex CLI | `codex` | `~/.codex/AGENTS.md` |
+| Gemini CLI | `gemini` | `~/.gemini/GEMINI.md` |
+| Qwen Code | `qwen` | `~/.qwen/QWEN.md` |
+| Kimi Code | `kimi` | `~/.kimi-code/AGENTS.md` |
+| DeepSeek Harness | `dsh` | `~/.dsh/AGENTS.md` |
+| opencode | `opencode` | `~/.opencode/AGENTS.md` |
+| Hermes Agent | `hermes` | `~/.hermes/AGENTS.md` |
+| GitHub Copilot | `copilot` | the current project's `.github/copilot-instructions.md` (**no global location**; requires an explicit `--target=copilot`) |
+
+The inserted section is fenced with `<!-- defect-resolution:begin/end -->`:
+**reinstalling never appends a duplicate**, and **uninstall removes only that
+section** — everything else you wrote in the same file stays intact.
+
 </details>
 
 <details>
@@ -81,6 +147,24 @@ says so and prints the download URL. Python is optional — it only affects the
 
 > ⚠️ If PowerShell refuses to run the script:
 > `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`
+
+**Target directory safety**: `-Target` is user-controllable and uninstall
+recursively deletes it, so **both** install and uninstall validate the path
+first. These targets are **rejected** (hard failure, nothing is changed):
+
+| Target | Result |
+|---|---|
+| Drive root (`C:\`) | ❌ rejected |
+| The user profile directory itself | ❌ rejected |
+| Windows system dirs / `Program Files` / `ProgramData` | ❌ rejected |
+| The source repo itself / its parent / a directory inside it | ❌ rejected |
+| The same, reached through a symlink or Junction | ❌ rejected |
+
+Uninstall has a second line of defence: the target must contain a **valid**
+`.install-info.json`, otherwise it is **not deleted** — just reported. A file
+that happens to share the name never makes the tool wipe your data.
+`PATH` entries are only removed when the tool added them itself; your own
+entries stay.
 
 </details>
 
@@ -241,9 +325,25 @@ Design choices worth knowing:
 
 **Version first, then commit.** The question is "which release fixed it", and the release sequence is **discrete and individually checkable** — a natural coarse filter. Find the first release where the bug disappears on the version axis, then do commit-level forensics inside that much narrower window. That window often shrinks from hundreds of commits to a handful.
 
+**Version attribution follows topology, not timestamps.** A fix may be contained in
+both `main` and an `X.Y-stable` release line (a backport), and backport tags are
+often created *later*. Sorting by timestamp mixes the two lines together, so
+"the previous version" can end up being a tag from the *other* branch — which
+tells a stable-branch user to upgrade to `v2.0.0`, a release that never existed
+on their line. The tool groups tags into release lines by **first-parent
+topology**, orders each line by ancestry, and when several lines are involved it
+reports each one separately and flags the ambiguity — it never compares version
+numbers across lines.
+
 **Line drift is handled.** The line numbers in an error belong to the **bad version**; the fixed version shifts them as lines are inserted or removed. So blame attribution uses **content anchoring** rather than line-number filtering: each line of the error region is located by its content in the fixed version, producing an anchored interval, and attribution is then taken over that interval. This covers both "rewrote the offending line" and "inserted a guard before it".
 
 **Evidence is weighted, not counted.** Matching a line of the user's known-good code (weight 5) is far stronger than "some sibling file changed" (weight 1). Ranking reflects evidence strength, not hit count.
+
+**"Cannot tell" is a real answer.** When the criterion command fails because of
+a broken build environment, when a file was renamed and can't be read, or when
+several release lines make the target ambiguous, the tool reports `UNKNOWN` or
+an ambiguity marker — it does not guess. A "fixed" conclusion derived from an
+environment failure is worse than no conclusion at all.
 
 **Verification is mandatory.** Stage 4 runs at least two methods. When a method can't run, the conclusion says "could not verify" and the confidence drops — speculation is never used as filler.
 
@@ -299,7 +399,7 @@ The downgrade reason must be written into the confidence line — a bare label i
 
 ## Script reference
 
-The skill ships six forensic scripts, each usable standalone.
+The skill ships eight forensic scripts, each usable standalone.
 
 | Script | Purpose | Key options |
 |---|---|---|
@@ -309,7 +409,24 @@ The skill ships six forensic scripts, each usable standalone.
 | `extract_symbols.py` | Stage 2: symbol/keyword extraction | `--kind syms\|greps\|paths` |
 | `collect.sh` | Stage 2: six-channel evidence collection | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` |
 | `inspect.sh` | Stage 3: candidate triage card + version attribution | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` |
+| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--keep` |
+| `report.sh` | When the latest code is still broken: upstream issue draft / fix suggestions | invoked automatically by `version_bisect.sh`; rarely run directly |
+
+**Criterion exit-code contract** (identical in `version_bisect.sh` and `verify.sh`):
+
+| Exit code | Verdict | Meaning |
+|:---:|---|---|
+| `0` | BAD | the defect is still present |
+| `1` | GOOD | the defect is gone |
+| `125` | UNKNOWN | this version cannot be judged (explicit skip) |
+| anything else | UNKNOWN | unexpected exit code — **never** treated as GOOD |
+
+> `make` failing with 127 because the compiler is missing is reported as
+> UNKNOWN, not as "this release fixed the bug". Saying "I couldn't tell" is
+> strictly better than a confident answer derived from a broken environment.
+>
+> ⚠ `--run-cmd` **executes the shell command you provide** (inside a temporary
+> worktree). Only use it on repositories you trust.
 
 `collect.sh` emits a **weighted evidence table**; the machine-readable line format is:
 
@@ -384,6 +501,40 @@ Every piece of evidence carries a weight; the weights sum to the candidate's ran
 - You only want to know who wrote a given line (`git blame` answers that in one command)
 - The fix commit is already known and you just need the code explained
 - It's a code review or routine git operations
+
+---
+
+## Don't know the fixed version? Still broken on the latest code?
+
+Often you only know the **bad version** ("this errors on v1.0.0") and have no idea
+whether it was ever fixed. Omit the good version or pass `-` to fall back to the
+repository's latest code:
+
+```bash
+bash "$S/version_bisect.sh" <repo> v1.0.0 --path src/foo.c --contains 'strcpy(buf, s);'
+# or pass "-" explicitly
+bash "$S/version_bisect.sh" <repo> v1.0.0 - --path src/foo.c --contains 'strcpy(buf, s);'
+```
+
+The tool checks the latest code **separately** (there may be no tag on it, so the
+release sequence alone can't tell you its state) and prints
+`LATEST_STATUS=BAD|GOOD|UNKNOWN` plus `LATEST_COMMIT`.
+
+**If the latest code is still broken**, it produces the next step automatically
+(`scripts/report.sh`):
+
+| Repository | Output |
+|---|---|
+| **Open source** | a **paste-ready upstream issue draft**: problem description, affected versions, reproduction steps (your criterion command), expected behaviour; plus the issue URL and a reminder to **search for duplicates first** |
+| **Private / local** | a **fix-suggestion draft**: suspect code locations, points to verify, repair directions, the regression test you must add, and a checklist for the developer |
+
+> ⚠ **Drafts only — nothing is sent.** No network calls, no credential reads, no
+> browser is opened. You paste the issue yourself after reviewing it; the fix
+> suggestions go to the developer for evaluation. The suggestions are **not a
+> verified patch** — they have not been built or tested.
+
+Machine-readable exit markers: `REPORT_KIND=upstream-issue|fix-suggestion`,
+`REPORT_DRAFT_ONLY=yes`, `ISSUE_URL=...`.
 
 ---
 

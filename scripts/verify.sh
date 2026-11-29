@@ -9,16 +9,34 @@
 # 安全：所有需要改工作树的操作（bisect / revert）都在**临时 worktree** 中执行，
 #       绝不触碰用户仓库的工作区与索引（--keep 保留临时 worktree 供人工排查）。
 #
-# --run-cmd 的判据约定（决定结论强度）——方向不能反：
-#       判据测试「报错触发条件是否仍成立」：成立 → exit 0；报错已消失 → exit 非 0。
-#       git bisect 的 first bad commit = 首个判据非 0 的提交 = 首个让报错消失的提交 = 修复 commit。
+# --run-cmd 的判据约定（决定结论强度）—— 方向不能反：
+#       判据测试「报错触发条件是否仍成立」，采用**三态**返回码：
+#         0   = BAD   缺陷仍然存在
+#         1   = GOOD  缺陷已经消失
+#         125 = UNKNOWN 当前环境/命令异常，无法判断
+#         其它非 0 退出码 = UNKNOWN（**不能**当成 GOOD）
+#
+#       ⚠ --run-cmd 会**执行用户提供的 shell 命令**。命令返回非 0 往往只是
+#         "编译器没装 / 依赖缺失 / 构建环境坏了"，而不是"bug 被修好了"。
+#         所以只有明确的 1 才算 GOOD，其余一律 UNKNOWN（跳过，不下结论）。
+#
+#       git bisect 的原生约定是 0=good / 1-127=bad / 125=skip。
+#       我们的三态与它**恰好同向**：缺陷仍在(0) → git good；缺陷已消失(1) → git bad。
+#       但 `bisect start` 的参数要按 git 语义摆对：**修复版本**在 git 眼里是
+#       "bad"（缺陷已消失）的一端，"问题版本"是 "good" 的一端 —— 这样
+#       "first bad commit" 才真的等于"首个让缺陷消失的提交"。
+#       唯一需要翻译的是 UNKNOWN：判据返回 125 或任何非 0/1 的退出码时，
+#       必须让 git **跳过**该提交，否则"编译器没装"会被误判成"这个提交修好了"。
+#
 #       例（条件仍在 → 0）：
 #         grep -q "error: .FOO_H. undeclared" <(make foo.o 2>&1)   # 编译错误还在
 #         grep -q "strcpy(dst, src)" src/foo.c                     # 危险调用还在
 #       反例（方向反了，会得到无意义结果）：
 #         grep -q "define FOO_H" include/foo.h                     # 这测的是"修复特征存在"
 #       若确实只有"修复特征"可测，用 ! 反转：! grep -q "define FOO_H" include/foo.h
-#       git bisect 约定：0=good，1-127=bad，125=skip，>127=abort。
+#
+# --keep：保留验证用的临时 worktree 供人工排查（**真的保留**，不会删掉）。
+#         保留时输出完整路径与可复制的清理命令。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib.sh
@@ -90,10 +108,14 @@ printf '父提交     %s\n' "$(short_sha "$REPO" "$CAND_P")"
 printf '路径       %s\n' "${PATHS[*]:-<未限定，符号对比将跳过>}"
 
 # 版本归属（"这个 bug 在哪个版本修好的"）
-first_containing_tag "$REPO" "$CAND"
-previous_tag "$REPO" "$CAND"
+version_attribution "$REPO" "$CAND"
 printf '修复版本   %s（首次包含该修复提交的发布版本）\n' "${FIRST_CONTAINING_TAG:-<尚未进入任何发布 tag>}"
 [ -n "$PREVIOUS_TAG" ] && printf '上个版本   %s（仍含此缺陷）\n' "$PREVIOUS_TAG"
+if [ "$AMBIGUOUS_LINES" = "yes" ]; then
+  printf '⚠ 多条发布线包含该修复，各线归属：\n'
+  printf '%s' "$RELEASE_LINES" | sed 's/^/  /'
+  printf '  包含该修复的分支: %s\n' "$BRANCHES_CONTAINING"
+fi
 echo "################################################################"
 
 # ---------------------------------------------------------------- 方法 B
@@ -159,8 +181,12 @@ fi
 
 # 已修复代码行落点（B 的最强形态）
 if [ -n "$FIXED" ] && [ -f "$FIXED" ] && [ "${#PATHS[@]}" -gt 0 ]; then
-  p="${PATHS[0]}"
-  PTXT=$(show_path "$CAND_P" "$p"); CTXT=$(show_path "$CAND" "$p")
+  # **遍历全部路径**，不是只看第一个。旧实现只取 ${PATHS[0]}，
+  # 修复落在第二个文件里时这一节会整段为空 —— 而这是判定"强候选"
+  # 最直接的证据，丢掉它等于把强候选降成弱候选。
+  #
+  # 统计按**全部路径累计**：修复代码行要"在任一候选路径里出现、且在所有父路径里都不出现"
+  # 才算落点成立。跨文件的修复（一半在 a.c、一半在 b.c）必须能合并判定。
   YES_C=0; NO_P=0; N=0
   echo
   printf -- '--- 「已修复代码」行落点（理想：候选 YES / 父 NO）---\n'
@@ -168,10 +194,16 @@ if [ -n "$FIXED" ] && [ -f "$FIXED" ] && [ "${#PATHS[@]}" -gt 0 ]; then
     l=$(printf '%s' "$l" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ "${#l}" -ge 8 ] || continue
     printf '%s' "$l" | grep -qE '^[[:punct:][:space:]]+$' && continue
-    inC="no"; inP="no"
-    [ -n "$CTXT" ] && printf '%s' "$CTXT" | grep -qF -- "$l" && inC="YES"
-    [ -n "$PTXT" ] && printf '%s' "$PTXT" | grep -qF -- "$l" && inP="YES"
-    printf '   [候选:%s 父:%s] %s\n' "$inC" "$inP" "$l"
+    # 在**任一**候选路径里出现即可
+    inC="no"; inP="no"; where=""
+    for p in "${PATHS[@]}"; do
+      PTXT=$(show_path "$CAND_P" "$p"); CTXT=$(show_path "$CAND" "$p")
+      if [ "$inC" != "YES" ] && [ -n "$CTXT" ] && printf '%s' "$CTXT" | grep -qF -- "$l"; then
+        inC="YES"; where="$p"
+      fi
+      if [ -n "$PTXT" ] && printf '%s' "$PTXT" | grep -qF -- "$l"; then inP="YES"; fi
+    done
+    printf '   [候选:%s 父:%s] %s%s\n' "$inC" "$inP" "$l" "${where:+  ($where)}"
     [ "$inC" = "YES" ] && YES_C=$((YES_C+1))
     [ "$inP" = "no" ] && NO_P=$((NO_P+1))
     N=$((N+1)); [ "$N" -ge 15 ] && break
@@ -196,6 +228,60 @@ if [ -n "$AA" ] && [ -n "$BB" ]; then
   RES_A="static-only"
 fi
 
+# --- 临时 worktree 生命周期管理 ------------------------------------------------
+#
+# 关键约束：
+#   1. --keep 必须**先判断再删除**。旧实现先 `worktree remove` 再看 KEEP，
+#      结果打印"已保留"但目录其实已经没了 —— 用户照着提示去调试会扑空。
+#   2. 方法 A 与方法 C 的 worktree 生命周期必须统一管理，
+#      不能各写一套 trap（多个 trap 会互相覆盖，导致 worktree 泄漏）。
+#   3. 正常退出、异常退出、Ctrl+C(SIGINT)、SIGTERM 都要能清理。
+#
+# 实现：用一个全局的 EXIT trap 统一清理；--keep 时**跳过删除**并打印
+#       完整、可复制的路径与清理命令。
+WT_LIST=""        # 需要清理的 worktree 路径（空格分隔）
+WT_TMPDIRS=""     # 需要删除的临时父目录
+
+wt_register() {  # $1 = worktree 路径；$2 = 临时父目录
+  WT_LIST="$WT_LIST $1"
+  [ -n "${2:-}" ] && WT_TMPDIRS="$WT_TMPDIRS $2"
+  return 0
+}
+
+wt_cleanup() {
+  local rc=$?
+  local w d
+  if [ "$KEEP" = "1" ]; then
+    # 保留模式：**不删** worktree。只在确有保留项时打印提示。
+    if [ -n "$(printf '%s' "$WT_LIST" | tr -d ' ')" ]; then
+      printf 'KEEP: 临时 worktree 已保留（未删除）：\n'
+      for w in $WT_LIST; do
+        [ -n "$w" ] || continue
+        printf '  路径: %s\n' "$w"
+        printf '    查看: git -C "%s" worktree list\n' "$REPO"
+        printf '    清理: git -C "%s" worktree remove --force "%s"\n' "$REPO" "$w"
+        printf '    或彻底删除（含残留目录）: rm -rf "%s"\n' "$w"
+      done
+    fi
+  else
+    for w in $WT_LIST; do
+      [ -n "$w" ] || continue
+      git -C "$REPO" worktree remove --force "$w" >/dev/null 2>&1 || true
+    done
+    for d in $WT_TMPDIRS; do
+      [ -n "$d" ] || continue
+      rm -rf "$d" 2>/dev/null || true
+    done
+  fi
+  # --keep 时临时父目录里除 worktree 外还有脚本/日志，保留它们供排查
+  return $rc
+}
+
+# 无论是否提供 --run-cmd，方法 C 也会建 worktree —— 所以 trap 必须**总是**装上，
+# 否则方法 C 的 worktree 会泄漏。
+trap wt_cleanup EXIT
+trap 'wt_cleanup; exit 130' INT TERM
+
 if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
   if [ -z "$AA" ] || [ -z "$BB" ]; then
     warn "--run-cmd 需要同时给 --A 与 --B，跳过真实 bisect"
@@ -203,38 +289,54 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
   else
     TMP=$(mktmpdir)
     WT="$TMP/wt"
-    cleanup() {
-      git -C "$REPO" worktree remove --force "$WT" >/dev/null 2>&1 || true
-      if [ "$KEEP" = "1" ]; then
-        printf 'KEEP: 临时 worktree 保留在 %s（用完请手动清理：git -C %s worktree remove --force %s）\n' "$WT" "$REPO" "$WT"
-      else
-        rm -rf "$TMP"
-      fi
-    }
-    trap cleanup EXIT
     printf -- '--- A3 真实 bisect（临时 worktree: %s）---\n' "$WT"
     note "git worktree add --detach '$WT' '$(short_sha "$REPO" "$BB")'"
     if ! git -C "$REPO" worktree add --detach "$WT" "$BB" >/dev/null 2>&1; then
       warn "worktree add 失败（blobless clone 可能需要联网取 blob；或路径被占用）"
       RES_A="fail(worktree 无法创建)"
     else
+      wt_register "$WT" "$TMP"
       BOUT="$TMP/bisect.out"
       # 判据写成脚本文件再执行，而不是 `bisect run bash -c "<cmd>"`：
       # git bisect run 内部会用 /bin/sh -c 拼接整条命令，嵌套引号在不同
       # 平台的 sh（Linux 的 dash vs macOS 的 bash 3.2 POSIX mode）里解析规则不同，
       # 判据里的双引号会被吃掉。走脚本文件就没有这一层引号嵌套。
+      #
+      # 判据脚本内部按**三态约定**返回：
+      #   0 = BAD(缺陷仍在) 1 = GOOD(缺陷已消失) 125 = UNKNOWN(跳过)
+      #
+      # git bisect run 的原生约定是 0=good / 1-127=bad / 125=skip。
+      # 我们的约定与它**恰好同向**：缺陷仍在(0) → git good；缺陷已消失(1) → git bad。
+      # 前提是 `bisect start` 的参数要按 git 的语义摆对（见下）。
+      #
+      # 唯一需要翻译的是 UNKNOWN：判据返回 125 或任何非 0/1 的退出码时，
+      # 必须让 git **跳过**这个提交（exit 125），而不是当成 "bad"（缺陷已消失）。
+      # 否则"编译器没装"这类构建失败会被误判成"这个提交修好了 bug"。
       CRIT="$TMP/criterion.sh"
       {
         printf '#!/usr/bin/env bash\n'
         printf 'cd "%s" || exit 125\n' "$WT"
         printf '%s\n' "$RUNCMD"
+        printf '\n'
+        printf '# --- 三态翻译（由 verify.sh 自动追加）---\n'
+        printf 'rc=$?\n'
+        printf 'case "$rc" in\n'
+        printf '  0)   exit 0   ;;\n'   # 缺陷仍在   → git good
+        printf '  1)   exit 1   ;;\n'   # 缺陷已消失 → git bad
+        printf '  125) exit 125 ;;\n'   # 显式跳过
+        printf '  *)   echo "判据返回 ${rc}（非 0/1/125）—— 视为无法判断（跳过该提交）" >&2\n'
+        printf '       exit 125 ;;\n'
+        printf 'esac\n'
       } > "$CRIT"
       chmod +x "$CRIT" 2>/dev/null || true
       set +e
       {
+        # git bisect start <bad> <good>：第一个参数是"坏"的一端。
+        # 我们要找的是"首个让缺陷**消失**的提交"，所以在 git 的语义里
+        # 缺陷已消失的一端（BB，修复版本）才是 "bad"，缺陷仍在的一端
+        # （AA，问题版本）是 "good"。这样 git 找到的 first 'bad' commit
+        # 才是我们要的"首个修复提交"。
         git -C "$WT" bisect start "$BB" "$AA"
-        # 125 是 git bisect 的"跳过"码，判据自身出错时用它而不是 1，
-        # 免得被误判成"这个提交是坏的"
         git -C "$WT" bisect run "$CRIT"
       } > "$BOUT" 2>&1
       BRC=$?
@@ -253,7 +355,8 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
         fi
       else
         RES_A="inconclusive(bisect 未给出 first bad commit, rc=$BRC)"
-        printf '判定: 未能从 bisect 输出中解析出 first bad commit（rc=%s）。检查 --run-cmd 的退出码约定是否符合 0=good/1-127=bad。\n' "$BRC"
+        printf '判定: 未能从 bisect 输出中解析出 first bad commit（rc=%s）。\n' "$BRC"
+        printf '      检查 --run-cmd 的退出码：0=缺陷仍在 1=缺陷已消失 125=跳过（其它退出码一律按跳过处理）。\n'
       fi
       git -C "$WT" bisect reset >/dev/null 2>&1 || true
     fi
@@ -282,7 +385,10 @@ else
     if ! git -C "$REPO" worktree add --detach "$WT2" "$BB" >/dev/null 2>&1; then
       warn "worktree add 失败，跳过方法 C"
       RES_C="fail(worktree 无法创建)"
+      rm -rf "$TMP2" 2>/dev/null || true
     else
+      # 与方法 A 共用同一套生命周期管理（同一个 EXIT trap）
+      wt_register "$WT2" "$TMP2"
       set +e
       git -C "$WT2" revert --no-commit "$CAND" > "$TMP2/revert.out" 2>&1
       RRC=$?
@@ -318,28 +424,38 @@ else
           fi
         fi
         if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
-          printf -- '--- 回滚后运行判据命令（约定同 bisect：触发条件仍在 → 0）---\n'
+          printf -- '--- 回滚后运行判据命令（三态约定：0=缺陷仍在 1=缺陷已消失 125=跳过）---\n'
           set +e
           ( cd "$WT2" && bash -c "$RUNCMD" ) > "$TMP2/run.out" 2>&1
           RRC2=$?
           set -e
           tail -n 15 "$TMP2/run.out" || true
           printf '退出码 = %s\n' "$RRC2"
-          if [ "$RRC2" -eq 0 ]; then
-            RES_C="pass(revert 后触发条件重建(判据=0)，与 bisect 约定一致)"
-            printf '判定: 回滚后判据命令重新满足（触发条件回到父提交状态）→ 原 commit 是消除该形态的直接原因\n'
-          else
-            RES_C="fail(revert 后触发条件未重建)"
-            printf '判定: 回滚后判据命令仍不满足 → 触发条件没有随 revert 恢复，该 commit 可能只是修复的一部分\n'
-            printf '      （若你的命令是"复现命令：报错重现 → 非 0"的约定，则此解读需反转，请人工复核）\n'
-          fi
+          case "$RRC2" in
+            0)
+              RES_C="pass(revert 后触发条件重建(判据=0)，与 bisect 约定一致)"
+              printf '判定: 回滚后判据命令重新满足（触发条件回到父提交状态）→ 原 commit 是消除该形态的直接原因\n'
+              ;;
+            1)
+              RES_C="fail(revert 后触发条件未重建)"
+              printf '判定: 回滚后判据命令仍不满足 → 触发条件没有随 revert 恢复，该 commit 可能只是修复的一部分\n'
+              ;;
+            125)
+              RES_C="inconclusive(revert 后判据返回 125，无法判断)"
+              printf '判定: 回滚后判据命令返回 125（显式跳过）→ 无法判断触发条件是否重建\n'
+              ;;
+            *)
+              RES_C="inconclusive(revert 后判据返回 ${RRC2}，非预期退出码)"
+              printf '判定: 回滚后判据命令返回 %s（非 0/1/125）—— 视为无法判断，不能当成"触发条件未重建"\n' "$RRC2"
+              printf '      非预期退出码通常意味着构建环境异常（缺编译器/缺依赖）。\n'
+              ;;
+          esac
         fi
       fi
       # 清理未提交的 revert（worktree 即将被删除，重置只是保险）
+      # 注意：真正的删除统一由 wt_cleanup（EXIT trap）负责 ——
+      # 这里只把工作树恢复干净，这样 --keep 保留的 worktree 也不会带着脏状态。
       git -C "$WT2" reset --hard >/dev/null 2>&1 || true
-      git -C "$REPO" worktree remove --force "$WT2" >/dev/null 2>&1 || true
-      [ "$KEEP" = "1" ] && printf 'KEEP: 方法 C 的 worktree 未保留（--keep 只对 bisect 生效）\n' || true
-      rm -rf "$TMP2"
     fi
   fi
 fi

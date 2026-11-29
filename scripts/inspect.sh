@@ -76,16 +76,26 @@ printf 'parents %s' "$(git -C "$REPO" show -s --format='%p' "$C")"
 printf '\n'
 
 # --- 版本归属（"这个 bug 在哪个版本修好的"）---
-first_containing_tag "$REPO" "$C"
-previous_tag "$REPO" "$C"
+version_attribution "$REPO" "$C"
 printf '\n=== 版本归属 ===\n'
 if [ -n "$FIRST_CONTAINING_TAG" ]; then
   printf '首次包含该修复的发布版本: %s  (%s)\n' "$FIRST_CONTAINING_TAG" "$FIRST_CONTAINING_DATE"
-  [ -n "$ALSO_CONTAINING_TAGS" ] && printf '同时包含该修复的其它版本: %s\n' "$ALSO_CONTAINING_TAGS"
+  [ -n "$ALSO_CONTAINING_TAGS" ] && printf '其它发布线上的修复版本: %s\n' "$ALSO_CONTAINING_TAGS"
 else
   printf '首次包含该修复的发布版本: (无 —— 该提交尚未进入任何 tag；可能尚未发布)\n'
 fi
 [ -n "$PREVIOUS_TAG" ] && printf '上一个发布版本（仍含此缺陷）: %s\n' "$PREVIOUS_TAG"
+# 多条发布线时必须显式提示 —— 不同发布线的版本不能互相比较，
+# "升级到最新版本"这种建议在多线场景下可能根本不解决问题。
+if [ "$AMBIGUOUS_LINES" = "yes" ]; then
+  printf '⚠ 该修复被**多条发布线**包含（主干 + 维护分支），各线版本归属如下：\n'
+  printf '%s' "$RELEASE_LINES" | sed 's/^/  /'
+  printf '  注意：不同发布线的版本号不可直接比较。\n'
+  printf '        请确认用户实际使用的是哪条发布线，再给出升级建议。\n'
+  printf '        包含该修复的分支: %s\n' "$BRANCHES_CONTAINING"
+else
+  printf '%s' "$RELEASE_LINES" | sed 's/^/  /'
+fi
 printf '描述用的最近 tag:          %s   <- 仅供定位，不要当作"修复版本"\n' "$(nearest_tag "$REPO" "$C")"
 echo
 echo "--- message 全文 ---"
@@ -168,19 +178,26 @@ fi
 echo
 echo "=== 「已修复代码」行落点（理想形态：候选YES / 父NO）==="
 if [ -n "$FIXED" ] && [ -f "$FIXED" ] && [ "${#PATHS[@]}" -gt 0 ]; then
-  p="${PATHS[0]}"
-  CTXT=$(show_path "$C" "$p"); PTXT=$(show_path "$P" "$p")
-  n=0
-  while IFS= read -r l; do
-    l=$(printf '%s' "$l" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-    [ "${#l}" -ge 8 ] || continue
-    printf '%s' "$l" | grep -qE '^[[:punct:][:space:]]+$' && continue
-    inC="no"; inP="no"
-    if [ -n "$CTXT" ] && printf '%s' "$CTXT" | grep -qF -- "$l"; then inC="YES"; fi
-    if [ -n "$PTXT" ] && printf '%s' "$PTXT" | grep -qF -- "$l"; then inP="YES"; fi
-    printf '   [候选:%s 父:%s] %s\n' "$inC" "$inP" "$l"
-    n=$((n+1)); [ "$n" -ge 15 ] && break
-  done < <(tr -d '\r' < "$FIXED" | awk '!seen[$0]++')
+  # **遍历全部路径**，不是只看第一个。旧实现只取 ${PATHS[0]}，
+  # 修复落在第二个文件里时这一节会整段为空 —— 而这是判定"强候选"
+  # 最直接的证据，丢掉它等于把强候选降成弱候选。
+  for p in "${PATHS[@]}"; do
+    CTXT=$(show_path "$C" "$p"); PTXT=$(show_path "$P" "$p")
+    n=0; hits=0
+    printf -- '-- %s\n' "$p"
+    while IFS= read -r l; do
+      l=$(printf '%s' "$l" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+      [ "${#l}" -ge 8 ] || continue
+      printf '%s' "$l" | grep -qE '^[[:punct:][:space:]]+$' && continue
+      inC="no"; inP="no"
+      if [ -n "$CTXT" ] && printf '%s' "$CTXT" | grep -qF -- "$l"; then inC="YES"; fi
+      if [ -n "$PTXT" ] && printf '%s' "$PTXT" | grep -qF -- "$l"; then inP="YES"; fi
+      printf '   [候选:%s 父:%s] %s\n' "$inC" "$inP" "$l"
+      [ "$inC" = "YES" ] && [ "$inP" = "no" ] && hits=$((hits+1))
+      n=$((n+1)); [ "$n" -ge 15 ] && break
+    done < <(tr -d '\r' < "$FIXED" | awk '!seen[$0]++')
+    [ "$n" -gt 0 ] && printf '   本路径命中（候选YES 且 父NO）: %s/%s\n' "$hits" "$n"
+  done
 elif [ -n "$FIXED" ]; then
   printf '（需要 --path 才能定位行落点）\n'
 else

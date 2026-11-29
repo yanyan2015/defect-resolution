@@ -41,6 +41,9 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=14"
+    "node": ">=16.7.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

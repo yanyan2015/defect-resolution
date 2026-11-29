@@ -32,7 +32,7 @@ description: "从 Git 历史取证，确认开源软件在某个版本上的 bug
 | 问题代码路径 | ✅ | `文件[:函数][:行范围]`；可来自本地代码，也可来自社区仓库指定版本 | — |
 | 仓库 | ✅ | **本地目录**（开源仓库副本 / 私有项目）或 `https://…/owner/repo.git` | — |
 | 问题版本 | 强烈建议 | tag / branch / commit / 本地 HEAD | 取修复 commit 的父提交 |
-| 修复版本 | 建议 | tag / branch / commit | 见下方降级链 |
+| 修复版本 | 建议 | tag / branch / commit | **可以不给** —— 省略或写 `-` 表示"不清楚是否已修复"，按仓库最新代码处理（见下方降级链） |
 | 已修复代码 | 选填 | (a) 可解析的版本引用 (b) 文本片段 (c) 两者 | 见下方降级链 |
 | 复现/构建命令 | 选填 | 一行能在"坏"版本失败、在"好"版本成功的命令 → 使真实 `git bisect run` 可用 | 只做静态验证，可信度上限为「中」 |
 
@@ -83,6 +83,7 @@ description: "从 Git 历史取证，确认开源软件在某个版本上的 bug
 | `collect.sh` | 阶段 2：六条互补追溯 + 去重 + 加权证据表（`--no-G` 可跳过 `-G` 通道省时，大仓库用） |
 | `inspect.sh` | 阶段 3：单个候选的语义筛选卡片 + 版本归属 |
 | `verify.sh` | 阶段 4：父提交对比 / 报错区对比 / 区间扫描 / 临时 worktree 反向验证 / 真实 bisect |
+| `report.sh` | 最新版仍未修复时：开源 → 上游 issue 草稿；私有 → 修改建议。**只生成草稿，不发送任何东西** |
 
 先读一次脚本的 `--help` 或源码顶部注释以确认参数，再调用。
 
@@ -150,6 +151,10 @@ merge-base:      <sha>
 # 先看版本序列
 $S/version_bisect.sh <repo> <坏版本> <好版本> --tag-list
 
+# 好版本可以省略或写成 -（用户不知道问题是否已经修复）→ 按仓库最新代码处理
+$S/version_bisect.sh <repo> <坏版本> --path <file> --contains '<报错现场文本>'
+$S/version_bisect.sh <repo> <坏版本> - --path <file> --contains '<报错现场文本>'
+
 # 逐版本判定，自动找到"bug 消失"的第一个版本
 $S/version_bisect.sh <repo> <坏版本> <好版本> \
   --path <file> --range <s>,<e> \
@@ -159,7 +164,7 @@ $S/version_bisect.sh <repo> <坏版本> <好版本> \
 # 或
   --missing '<修复版才有的内容>'          # 该内容出现 = 已修复
 # 或
-  --run-cmd '<复现命令>'                  # 与 bisect 同约定：0 = 仍有 bug
+  --run-cmd '<复现命令>'                  # 三态约定：0=BAD 1=GOOD 125/其它=UNKNOWN
 ```
 
 输出：
@@ -167,7 +172,7 @@ $S/version_bisect.sh <repo> <坏版本> <好版本> \
 ```
 FIX_VERSION=v1.2.0            ← bug 在这个版本修好了
 STILL_BROKEN_BEFORE=v1.1.0    ← 上一个版本仍有问题
-VERSION_TABLE=v1.0.0=broken,v1.1.0=broken,v1.2.0=fixed,
+VERSION_TABLE=v1.0.0=BAD,v1.1.0=BAD,v1.2.0=GOOD,
 ```
 
 **拿到 `FIX_VERSION` 后，把阶段 2 的取证区间收窄到 `[STILL_BROKEN_BEFORE .. FIX_VERSION]`** —— 这时区间里通常只有个位数的提交，取证精度和效率都大幅提升。
@@ -179,10 +184,64 @@ VERSION_TABLE=v1.0.0=broken,v1.1.0=broken,v1.2.0=fixed,
 | `--contains '<文本>'` | 该文本消失 = 已修复 | 报错现场的那行代码（最常用） |
 | `--sym '<符号>'` | 该符号消失 = 已修复 | 报错点名的函数/宏/变量 |
 | `--missing '<内容>'` | 该内容出现 = 已修复 | 修复补上的宏定义、判空守卫（内容必须在坏版本中**不存在**，否则会被忽略并警告） |
-| `--run-cmd '<命令>'` | 命令 0 = 仍有 bug | 有可复现/可编译的判据时最准 |
+| `--run-cmd '<命令>'` | 三态：0=仍有 bug / 1=已修复 / 125 或其它=无法判断 | 有可复现/可编译的判据时最准 |
 | 自动判据 | 坏版本中该文件的内容是否还在 | 兜底；给 `--path` 即可启用 |
 
-**没找到转变点时**（`FIX_VERSION` 为空）按序排查：判据选错 → 修复在好版本之后未发版 → 修复不在 `--path` 指定的文件里（去掉 `--path` 用 `--all-versions` 重查）→ 仓库无 tag（改用分支锚点）。
+**多路径与多判据的语义**（避免误判，务必理解）：
+
+- **多个 `--path` 会全部检查再汇总**：任一路径仍含缺陷特征 → 整体 `BAD`；
+  全部路径都不含 → `GOOD`。文件不存在 / 被重命名 / 读不出来 → `UNKNOWN`
+  （**不等于**已修复 —— 文件没了不代表缺陷没了）。
+- **多个静态判据之间是「与」关系**：任一判据仍成立 → `BAD`；全部满足 → `GOOD`。
+- **多个 `--missing` 按「全部满足」（AND）判定**：缺任意一个 → `BAD`。
+- **`--run-cmd` 不能与静态判据混用** —— 两者对"已修复"的定义不同（命令退出码 vs
+  内容比对），混用会让 `FIX_VERSION` 的含义不明确。混用时脚本直接报参数错误。
+
+**`--run-cmd` 的三态约定**（与 `verify.sh` 完全一致）：
+
+| 退出码 | 判定 | 说明 |
+|:---:|---|---|
+| `0` | `BAD` | 缺陷仍然存在 |
+| `1` | `GOOD` | 缺陷已经消失 |
+| `125` | `UNKNOWN` | 显式跳过：该版本无法判断 |
+| 其它 | `UNKNOWN` | 非预期退出码 —— **不能**当成已修复 |
+
+> ⚠ **非 0 退出码不等于"修好了"。** `make test` 因缺编译器而失败，
+> 会被如实判成 `UNKNOWN` 而不是 `GOOD`。这是刻意的：宁可说"无法判断"，
+> 也不能给出一个看起来确定、实际上毫无依据的 `FIX_VERSION`。
+>
+> ⚠ `--run-cmd` 会**执行用户提供的 shell 命令**（在临时 worktree 里）。
+> 只对你信任的仓库使用。
+
+**没找到转变点时**（`FIX_VERSION` 为空）按序排查：判据选错 → 修复在好版本之后未发版 → 修复不在 `--path` 指定的文件里（去掉 `--path` 用 `--all-versions` 重查）→ 仓库无 tag（改用分支锚点）→ 有版本处于 `UNKNOWN`（判据命令环境有问题，不能排除修复其实已发生）。
+
+### 修复版本未知 / 最新版仍未修复
+
+用户常常**只知道坏版本**（"v1.0.0 上有这个错"），不知道后来有没有修。这时把
+好版本省略或写成 `-`，脚本按**仓库最新代码**处理：
+
+```bash
+$S/version_bisect.sh <repo> <坏版本> --path <file> --contains '<报错现场文本>'
+# 或显式写成 -
+$S/version_bisect.sh <repo> <坏版本> - --path <file> --contains '<报错现场文本>'
+```
+
+脚本会**额外**对最新代码单独判一次（最新代码上可能没有 tag，只看版本序列
+推不出最新版的状态），然后输出 `LATEST_STATUS=BAD|GOOD|UNKNOWN` 与 `LATEST_COMMIT`。
+
+**若 `LATEST_STATUS=BAD`（最新代码上问题仍然存在）**，脚本自动调用 `report.sh`
+给出下一步，两种仓库两种出口：
+
+| 仓库 | 输出 |
+|---|---|
+| **开源项目**（有 remote 且是 GitHub/GitLab/Gitee） | 可直接粘贴的**社区 issue 草稿**：问题描述、影响版本、复现步骤（就是判据命令）、期望行为；附提 issue 入口，并提醒**先搜重**避免重复提单 |
+| **私有 / 本地项目** | **修改建议草稿**：可疑代码位置、需要核对的点、修复方向、必须补的回归测试、开发人员的核对清单 |
+
+> ⚠ **只生成草稿，不发送任何东西。** 没有网络调用、不读凭据、不打开浏览器。
+> issue 要用户确认后自己粘贴出去；修改建议交给开发人员评估。
+> 修复建议**不是已经验证过的补丁** —— 没构建过、没跑过测试。
+
+机器可读出口：`REPORT_KIND=upstream-issue|fix-suggestion`、`REPORT_DRAFT_ONLY=yes`、`ISSUE_URL=...`。
 
 ---
 
@@ -324,8 +383,24 @@ $S/verify.sh <repo> <candidate> --A <问题版本> --B <修复版本> \
 ### 方法 A：二分验证（真实或静态）
 
 - **真实 bisect**（有可复现命令时首选）：`--run-cmd` 会在**临时 worktree** 中执行
-  `git bisect start <B> <A>` → `git bisect run <cmd>` → 记录 first bad commit → `git bisect reset`（`trap` 保证清理）。
-  判据设计（命令必须把"报错是否出现"变成退出码，见 `references/verification.md`）：非 0 = 坏版本。
+  `git bisect start <B> <A>` → `git bisect run <判据脚本>` → 记录 first bad commit →
+  `git bisect reset`（`trap` 保证清理，异常退出与 Ctrl+C 也会清理）。
+
+  判据用**三态**返回码（与 `version_bisect.sh` 完全一致）：
+
+  | 退出码 | 判定 | 说明 |
+  |:--:|---|---|
+  | `0` | BAD | 缺陷仍然存在 |
+  | `1` | GOOD | 缺陷已经消失 |
+  | `125` | UNKNOWN | 显式跳过：该版本无法判断 |
+  | 其它 | UNKNOWN | 非预期退出码 —— **不能**当成已修复 |
+
+  > ⚠ 非 0 不等于"修好了"。`make` 因缺编译器而失败会被判成 `UNKNOWN`，
+  > 不会被当成"这个提交修好了 bug"。判据脚本内部会把 UNKNOWN 翻译成
+  > git bisect 的"跳过"（exit 125），所以坏掉的构建环境不会污染结论。
+
+  > ⚠ `--run-cmd` 会**执行用户提供的 shell 命令**。只对信任的仓库使用。
+
   结论形态："该 commit 是首个使报错消失的提交"（bisect 会直接给出 first bad commit）。
 - **静态近似**（无法运行时）：
   ```bash
@@ -333,6 +408,8 @@ $S/verify.sh <repo> <candidate> --A <问题版本> --B <修复版本> \
   git -C <repo> log --oneline <A>..<cand>^ -- <file>     # 之前是否已有等价修复被漏掉？
   ```
   静态近似**只能排除**"更早的等价修复"，**不能**证明原报错确实消失 —— 在结论里如实标注。
+- **`--keep`**：保留验证用的临时 worktree 供人工排查（**真的保留**，不会删掉），
+  输出里给出完整路径与可复制的清理命令。不用 `--keep` 时临时 worktree 会被清理干净。
 
 ### 方法 B：父提交对比
 
@@ -350,7 +427,22 @@ $S/inspect.sh <repo> <candidate> --path <file>     # 「版本归属」段
 $S/verify.sh  <repo> <candidate> --A <A> --B <B> ... # 头部也会打印
 ```
 
-**关键陷阱**：不要用 `git describe --tags --abbrev=0 <commit>` 当作"修复版本"。它返回的是**最近的上游 tag**，对于"修复落在两个 tag 之间"的情况会给出**上一个** tag —— 也就是那个**还带着 bug** 的版本。正确算法是：找出所有**包含**该 commit 的 tag，取最早的那个。
+**关键陷阱 1**：不要用 `git describe --tags --abbrev=0 <commit>` 当作"修复版本"。它返回的是**最近的上游 tag**，对于"修复落在两个 tag 之间"的情况会给出**上一个** tag —— 也就是那个**还带着 bug** 的版本。
+
+**关键陷阱 2（跨分支）**：不要用 `git tag --no-contains <fix> --sort=-creatordate | head -1`
+找"上一个版本" —— 它会把**其它分支**上的 tag 当成当前发布线的上一个版本。
+给 `stable-1.0` 用户建议"升级到 v2.0.0"（一个只在 main 上存在的版本）
+是这类 bug 的典型后果。
+
+**正确算法（分支感知）**：
+
+1. 两个 tag 同线 ⟺ 它们的 commit 互为祖先（同一条 first-parent 链）。
+2. 线内顺序由**拓扑**决定（`git log --first-parent --simplify-by-decoration`），
+   **不用时间戳** —— backport 的 tag 常常打得更晚但版本号更小。
+3. 取序列里**最后一个**包含该修复的 tag = 首次包含修复的发布版本
+   （序列是"新→旧"，越靠后越早）。它之后（更旧）的第一个不含修复的 tag
+   = 上一个仍含缺陷的版本。
+4. 多条发布线时**分别**给出归属并标记歧义 —— 不同发布线的版本号不可直接比较。
 
 判断依据：`git merge-base --is-ancestor <fix> <tag>` 为真即表示该 tag 已包含此修复。
 
@@ -360,6 +452,10 @@ $S/verify.sh  <repo> <candidate> --A <A> --B <B> ... # 头部也会打印
 git -C <repo> branch -a --contains <fix>       # 修复在哪些分支上（main / X.Y-stable）
 git -C <repo> tag --contains <fix> | head      # 哪些发布版本包含此修复
 ```
+
+> 同一个 bug 在 main 与 stable 上可能是**两个不同的 commit**。它们即使
+> message 与 diff 都几乎一样，也必须分别给出各自的 sha、所属分支与版本归属。
+> `git patch-id` 只能说明两个 diff 内容**等价**，不能说明它们是同一个 commit。
 
 如果修复**只**在维护分支而不在主干，说明它还没进入下一个大版本 —— 结论里要说清楚。
 

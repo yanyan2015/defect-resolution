@@ -28,28 +28,89 @@ v1.0.0          # ← 错！v1.0.0 是有 bug 的版本
 
 用这个结果回答"在哪个版本修好的"，会得到「v1.0.0 就修好了」这种荒谬结论。
 
-### 正确算法
+### 正确算法：分支感知 + 拓扑定序
 
-```bash
-# 该 tag 是否已包含这个修复？= 该 tag 的 commit 是修复 commit 的后代
-git merge-base --is-ancestor <fix> <tag>^{commit}
+单纯"遍历所有 tag，取最早包含该修复的那个"还是不够 —— 因为
+**不同分支上的 tag 没有先后关系**。最常见的踩坑：
+
+```
+main         (开发)     ─────────────► v3.0.0
+                          fix
+X.Y-stable  (维护)     ───fix──► v2.9.1
 ```
 
-遍历所有 tag，取**满足条件的最早**那个（按 tag 的 creatordate 排序）：
+问「stable 分支上那个 backport 修复的上一个版本是什么」时，如果按
+**时间戳**或**全局排序**去找，很容易取到 `v3.0.0` —— 一个主线版本。
+给 stable 用户的升级建议于是变成"升到 v3.0.0"，而那条分支根本没有 v3.0.0。
+
+所以算法分三步：
+
+**① 把 tag 分组到"发布线"**
+
+两个 tag 同线 ⟺ 它们的 commit 互为祖先（同一条 first-parent 链上）：
 
 ```bash
-git for-each-ref --format='%(refname:short) %(objectname)' --sort=creatordate refs/tags
+git merge-base --is-ancestor <tagA-commit> <tagB-commit>
 ```
 
-`lib.sh` 的 `first_containing_tag()` 实现了这个逻辑，`inspect.sh` 与 `verify.sh` 都会打印结果：
+**② 线内用拓扑定序，不用时间戳**
+
+沿 first-parent 链，git 会把链上所有带装饰（tag / branch）的提交
+按**拓扑顺序**（新→旧）列出：
+
+```bash
+git log --first-parent --simplify-by-decoration --format='%H' <tip>
+```
+
+再对每个 commit 用 `git tag --points-at` 反查它上面的 tag 名
+（这样 tag 名里含空格或逗号也不会切错）。
+
+**③ 取"最后一个"包含修复的 tag**
+
+序列是"新→旧"，所以越靠后 = 越早。**最后**一个包含修复的 tag
+才是"首次包含该修复的发布版本"（最早的含修复版本）。
+"上一个仍含缺陷的版本"则是它**之后**（更旧）的第一个不含修复的 tag。
+
+> ⚠ 取第一个是错的 —— 会得到"最新的含修复版本"。修复落在中间版本时，
+> 那会把 v2.0.0 说成"修复版本"，而真正修好的是 v1.1.0。
+
+**④ 多条发布线时分别给出归属**
+
+同一个 commit 可能同时被 main 与 stable 包含。这时两条线**各自**算出
+自己的版本归属，并明确标记"存在多条发布线" —— 绝不跨线比较版本号，
+也不猜。
+
+`lib.sh` 的 `version_attribution()` 实现了这个逻辑，
+`inspect.sh` 与 `verify.sh` 都会打印结果：
 
 ```
 === 版本归属 ===
 首次包含该修复的发布版本: v1.1.0  (2026-11-16)
-同时包含该修复的其它版本: v2.0.0
 上一个发布版本（仍含此缺陷）: v1.0.0
+  发布线 1: 修复版本=v1.1.0  上一个含缺陷版本=v1.0.0
 描述用的最近 tag:          v1.0.0   <- 仅供定位，不要当作"修复版本"
 ```
+
+多线时：
+
+```
+=== 版本归属 ===
+首次包含该修复的发布版本: v3.0.0  (2026-03-02)
+其它发布线上的修复版本: v2.9.1
+上一个发布版本（仍含此缺陷）: v2.9.0
+⚠ 该修复被**多条发布线**包含（主干 + 维护分支），各线版本归属如下：
+  发布线 1: 修复版本=v3.0.0  上一个含缺陷版本=v2.9.0
+  发布线 2: 修复版本=v2.9.1  上一个含缺陷版本=v2.8.4
+  注意：不同发布线的版本号不可直接比较。
+        请确认用户实际使用的是哪条发布线，再给出升级建议。
+        包含该修复的分支: main,stable-2.9
+```
+
+### 日期语义
+
+用 **tag 的 creatordate**（打标签的时间），不是 commit 的 author date ——
+cherry-pick / backport 会保留原 author date，用它排序会把多年前的
+backport 排错位。
 
 ---
 
@@ -66,6 +127,13 @@ git tag --contains <fix>
 git log --all --oneline --grep='<issue 号>' -S'<符号>'
 git log --all --cherry-mark --left-right --oneline <main>...<stable>
 ```
+
+> **同一个 bug 在两条分支上的两个 commit 不是同一个 commit** ——
+> 即使 message 与 diff 都几乎一样，它们仍是两个独立的 commit。
+> 报告结论时必须分别给出各自的 sha、所属分支与版本归属。
+> `git patch-id` 可以用来判断两个 diff 是否**内容等价**，但那是
+> "等价证据"，不是"同一个 commit"。
+
 
 ---
 

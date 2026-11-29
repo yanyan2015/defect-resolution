@@ -358,14 +358,35 @@ echo "### 通道 6/6：跨路径扩散（修复可能不在报错文件里）"
 #   ④ 报错符号的定义处（全仓 pickaxe 该符号的定义所在文件）
 for p in ${PATHS[@]+"${PATHS[@]}"}; do
   pdir=$(dirname "$p")
-  # ① 同目录（git log --name-only 的格式：commit 行 → 空行 → 文件行…）
-  out=$(git -C "$REPO" log --format='%h%x00' --name-only "$A..$B" -- "$pdir" 2>/dev/null \
-        | tr '\0' ' ' \
-        | awk 'BEGIN{n=0} /^$/ {next} /^[0-9a-f]{7,} /{sha=$1; next} {print sha"\t"$0}' \
-        | grep -v -F "$p	" | sort -u | head -n 60 || true)
+  # ① 同目录的其它文件（头文件、兄弟源文件）
+  #
+  # 解析 git log --name-only 的输出必须用 **NUL 分隔**：
+  #   * 文件名可能含空格（"src/my module/foo.c"）—— 空格分隔会切错；
+  #   * 文件名可能含 Tab —— 用 "\t" 字面量去 grep 过滤根本匹配不到；
+  #   * 文件名可能含换行 —— 只有 NUL 分隔能保证正确。
+  # 做法：--format='%x01%H' --name-only -z 让每个提交以 \x01 打头、\0 结尾，
+  # 每个文件名也是 \0 结尾；再用 awk 以 RS='\0' 逐条解析。
+  # 注意：-L 形式的路径过滤（"$p\t"）在这里完全不用 —— 改成在 awk 里精确比较。
+  out=$(git -C "$REPO" log --format='%x01%H' --name-only -z "$A..$B" -- "$pdir" 2>/dev/null \
+        | awk -v RS='\0' -v target="$p" '
+            {
+              rec = $0
+              # 提交头：\x01 + 40位 sha
+              if (substr(rec, 1, 1) == "\001") { sha = substr(rec, 2); next }
+              # 文件名记录：去掉 git 在 \0 之后补的那个 \n
+              f = rec
+              sub(/^\n/, "", f)
+              if (f == "") next
+              if (sha == "") next
+              # 精确排除目标文件本身 —— 它由其它通道负责，不算 sibling
+              if (f == target) next
+              print sha "\t" f
+            }
+          ' | sort -u | head -n 60 || true)
   if [ -n "$out" ]; then
     while IFS=$'\t' read -r sha f; do
       [ -n "$sha" ] || continue
+      [ -n "$f" ] || continue
       full=$(resolve_ref "$REPO" "$sha") || continue
       record "$full" 1 "sibling-path:$p" "同目录($pdir)的 $f 被改动 → 可能影响该路径的编译/行为"
     done <<< "$out"
@@ -416,7 +437,7 @@ else
     ROW=$((ROW+1))
     FIXTAG=""
     if [ "$ROW" -le "$TOPN" ]; then
-      first_containing_tag "$REPO" "$sha"
+      version_attribution "$REPO" "$sha"
       FIXTAG="${FIRST_CONTAINING_TAG:-未发布}"
     fi
     printf '%-8s %-6s %-10s %-11s %-14s %s\n' "$w" "$n" "$(short_sha "$REPO" "$sha")" \
@@ -435,8 +456,10 @@ else
     br=""
     if [ "$ROW" -le "$TOPN" ]; then
       br=$(git -C "$REPO" branch -a --contains "$sha" 2>/dev/null | sed 's/^[* ] *//' | tr '\n' ',' | sed 's/,$//' || true)
-      first_containing_tag "$REPO" "$sha"
+      version_attribution "$REPO" "$sha"
       [ -n "$FIRST_CONTAINING_TAG" ] && br="$br|fix:${FIRST_CONTAINING_TAG}"
+      # 多发布线时把每条线的版本都带上，避免下游把不同分支的版本混用
+      [ "$AMBIGUOUS_LINES" = "yes" ] && br="$br|lines:${nlines:-multi}"
     fi
     printf 'CAND|%s|%s|%s|%s|%s|%s|%s\n' "$(short_sha "$REPO" "$sha")" "$sha" "$w" "$n" \
       "$(date_of "$REPO" "$sha")" "$(subject_of "$REPO" "$sha")" "${br:-}"

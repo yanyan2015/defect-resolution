@@ -29,6 +29,16 @@
 .PARAMETER Uninstall
     卸载：删除安装目录并移除 PATH 条目
 
+.NOTES
+    安全边界：
+      * 安装与卸载都会先做目标目录安全校验（Normalize-InstallTarget +
+        Test-SafeInstallTarget）。磁盘根目录、用户主目录、系统目录、
+        源码仓库本身/其父目录/其内部目录一律拒绝。
+      * 卸载必须能在目标目录里找到本工具写的 .install-info.json，
+        否则只提示不删除 —— 绝不因为"目录里有个同名文件"就递归删除。
+      * PATH 只移除**本工具自己添加**的条目（依据安装元数据里的
+        addedToPath 与 bashBinDir），且在删除目录**之前**处理。
+
 .EXAMPLE
     .\install.ps1
     # 安装到当前用户并自动配置 PATH
@@ -90,6 +100,213 @@ function ConvertTo-BashPath {
         return "/$($Matches[1].ToLower())/" + ($Matches[2] -replace '\\', '/')
     }
     return ($full -replace '\\', '/')
+}
+
+# ---------------------------------------------------------------------------
+# 安装目标目录的安全校验
+#
+# 为什么需要：-Target 是用户可控的，而卸载会对它执行
+# `Remove-Item -Recurse -Force`。如果用户（或脚本）误传了 C:\ 、用户主目录、
+# 系统目录或源码仓库本身，一次卸载就会删掉不该删的东西 —— 且不可逆。
+#
+# 三道防线：
+#   1. Normalize-InstallTarget  把路径规范化（绝对化 + 去掉尾部分隔符 +
+#      解析符号链接/Junction），消除「同一目录的多种写法」。
+#   2. Test-SafeInstallTarget   拒绝一切危险目标（磁盘根、用户主目录、
+#      系统目录、源码仓库本身/父目录/内部目录）。
+#   3. Test-ManagedInstallDirectory  卸载时校验 .install-info.json，
+#      确认这个目录确实是本工具安装的，才允许删除。
+# ---------------------------------------------------------------------------
+
+function Normalize-InstallTarget {
+    <#
+        把目标路径规范化成可比对的绝对路径。
+        - 绝对化（相对路径基于当前目录解析）
+        - 去掉尾部的 '\' 与 '/'（根目录 C:\ 除外）
+        - 解析 Reparse Point（Junction / 符号链接）到真实目标 ——
+          否则 "C:\safe" 指向 "C:\" 时可以绕过根目录检查
+    #>
+    param([string] $Path)
+    if (-not $Path) { return $null }
+
+    $full = $null
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+    } catch {
+        Write-Err "目标路径无效：$Path —— $($_.Exception.Message)"
+        return $null
+    }
+    if (-not $full) { return $null }
+
+    # 去掉尾部分隔符，但保留盘符根（C:\ 与 C:）
+    while ($full.Length -gt 3 -and ($full.EndsWith('\') -or $full.EndsWith('/'))) {
+        $full = $full.Substring(0, $full.Length - 1)
+    }
+    $full = $full -replace '/', '\'
+
+    # 解析符号链接 / Junction：取它指向的真实路径。
+    # 只在路径**存在**时解析；不存在时保持原样（后续会创建它）。
+    try {
+        if (Test-Path -LiteralPath $full) {
+            $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+            if ($item.PSObject.Properties['Target'] -and $item.Target) {
+                $target = $item.Target
+                if ($target -is [System.Array]) { $target = $target[0] }
+                if ($target -and -not [System.IO.Path]::IsPathRooted($target)) {
+                    $target = Join-Path (Split-Path -Parent $full) $target
+                }
+                if ($target) {
+                    $resolved = [System.IO.Path]::GetFullPath($target)
+                    while ($resolved.Length -gt 3 -and ($resolved.EndsWith('\') -or $resolved.EndsWith('/'))) {
+                        $resolved = $resolved.Substring(0, $resolved.Length - 1)
+                    }
+                    $full = $resolved
+                }
+            }
+        }
+    } catch {
+        # 解析失败不致命 —— 后续 Test-SafeInstallTarget 仍会做字符串级检查
+    }
+    return $full
+}
+
+function Test-PathIsUnder {
+    <#
+        $Child 是否在 $Parent 之内（含 $Parent 本身）。
+        大小写不敏感（Windows 语义）。$Parent 必须已规范化。
+    #>
+    param([string] $Child, [string] $Parent)
+    if (-not $Child -or -not $Parent) { return $false }
+    $c = $Child.TrimEnd('\')
+    $p = $Parent.TrimEnd('\')
+    if ($c -ieq $p) { return $true }
+    return $c.StartsWith($p + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-SafeInstallTarget {
+    <#
+        目标目录是否**安全**（可以安装 / 可以删除）。
+        返回 $true 表示安全；$false 表示危险，必须拒绝执行。
+        危险目标一律是硬失败（exit 1），不是"警告后继续"。
+    #>
+    param(
+        [string] $Target,
+        [string] $RepoRoot
+    )
+    if (-not $Target) {
+        Write-Err "目标目录为空，拒绝执行。"
+        return $false
+    }
+
+    # ① 磁盘根目录：C:\ D:\ \\server\share\
+    $driveRoot = $false
+    if ($Target -match '^([A-Za-z]):\\?$') { $driveRoot = $true }
+    if ($Target -match '^\\\\[^\\]+\\[^\\]+\\?$') { $driveRoot = $true }   # UNC 共享根
+    if ($driveRoot) {
+        Write-Err "拒绝操作磁盘根目录：$Target"
+        Write-Host "        这是灾难性误操作（会删除整个盘），已中止。" -ForegroundColor Yellow
+        return $false
+    }
+
+    # ② 用户主目录本身（以及 systemdrive 根）
+    #    注意：变量名**不能**叫 $home —— PowerShell 的 $HOME 是只读常量，
+    #    在函数里赋值会直接抛"无法覆盖变量 HOME"错误。
+    $userHome = $null
+    try { $userHome = [System.IO.Path]::GetFullPath($env:USERPROFILE) } catch { }
+    if ($userHome) {
+        $userHome = $userHome.TrimEnd('\')
+        if ($Target.TrimEnd('\') -ieq $userHome) {
+            Write-Err "拒绝操作用户主目录：$Target"
+            Write-Host "        主目录不是安装目标，请用子目录（如 $userHome\.claude\skills\defect-resolution）。" -ForegroundColor Yellow
+            return $false
+        }
+    }
+    $sysRoot = $env:SystemDrive
+    if ($sysRoot) {
+        $sysRootFull = "$sysRoot\"
+        if ($Target -ieq $sysRootFull -or $Target -ieq $sysRoot) {
+            Write-Err "拒绝操作系统盘根目录：$Target"
+            return $false
+        }
+    }
+
+    # ③ Windows 系统目录 / 重要程序目录
+    $protected = @(
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData,
+        $env:System32,
+        $env:WINDIR,
+        "$env:SystemRoot\System32",
+        "$env:SystemRoot\SysWOW64"
+    )
+    foreach ($p in $protected) {
+        if (-not $p) { continue }
+        try { $pn = [System.IO.Path]::GetFullPath($p) } catch { continue }
+        if ($Target.TrimEnd('\') -ieq $pn.TrimEnd('\')) {
+            Write-Err "拒绝操作系统目录：$Target"
+            Write-Host "        系统目录不是安装目标，已中止。" -ForegroundColor Yellow
+            return $false
+        }
+    }
+
+    # ④ 与源码仓库的关系：本身 / 父目录 / 内部目录 全部拒绝。
+    #    源码仓库里可能有用户的未提交工作，删掉就找不回来了。
+    if ($RepoRoot) {
+        try {
+            $repoNorm = Normalize-InstallTarget $RepoRoot
+            if ($repoNorm) {
+                if ($Target.TrimEnd('\') -ieq $repoNorm.TrimEnd('\')) {
+                    Write-Err "拒绝把源码仓库目录当作安装目标：$Target"
+                    Write-Host "        这会覆盖/删除你的源码。已中止。" -ForegroundColor Yellow
+                    return $false
+                }
+                if (Test-PathIsUnder $Target $repoNorm) {
+                    Write-Err "拒绝把安装目标放在源码仓库内部：$Target"
+                    Write-Host "        源码仓库（$repoNorm）内不允许安装，以免破坏用户工作区。" -ForegroundColor Yellow
+                    return $false
+                }
+                if (Test-PathIsUnder $repoNorm $Target) {
+                    Write-Err "拒绝把源码仓库的父目录当作安装目标：$Target"
+                    Write-Host "        卸载时会递归删除该目录，源码仓库（$repoNorm）会被一并删除。已中止。" -ForegroundColor Yellow
+                    return $false
+                }
+            }
+        } catch {
+            Write-Warn2 "无法判定目标与源码仓库的关系：$($_.Exception.Message)"
+        }
+    }
+    return $true
+}
+
+function Test-ManagedInstallDirectory {
+    <#
+        目标目录是否是**本工具管理的**安装目录。
+        判据：目录里存在 .install-info.json，且其中的 targetDir 与当前目标一致。
+        没有有效标记 → 返回 $false（调用方不得递归删除）。
+    #>
+    param([string] $Target)
+    if (-not $Target -or -not (Test-Path -LiteralPath $Target)) { return $false }
+    $metaPath = Join-Path $Target '.install-info.json'
+    if (-not (Test-Path -LiteralPath $metaPath)) { return $false }
+    try {
+        $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+        if (-not $meta) { return $false }
+        # 元数据必须自洽：targetDir 与实际目录一致
+        if ($meta.PSObject.Properties.Name -contains 'targetDir' -and $meta.targetDir) {
+            $mt = Normalize-InstallTarget $meta.targetDir
+            if ($mt -and ($mt.TrimEnd('\') -ine $Target.TrimEnd('\'))) { return $false }
+        }
+        # 必须有 skill 的标志性文件，否则不是本工具装的
+        $hasSkill = Test-Path -LiteralPath (Join-Path $Target 'SKILL.md')
+        if (-not $hasSkill) { return $false }
+        return $true
+    } catch {
+        # 元数据损坏 → 安全降级：视为"非本工具管理"，不删
+        Write-Warn2 "安装元信息无法解析（视为非本工具管理的目录，不删除）：$($_.Exception.Message)"
+        return $false
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -225,52 +442,101 @@ Write-Host "  仓库：$repoRoot" -ForegroundColor DarkGray
 Write-Host "  目标：$Target" -ForegroundColor DarkGray
 Write-Host ""
 
+# --- 目标目录安全校验（安装与卸载共用）----------------------------------------
+# 规范化 → 拒绝危险目标。危险目标一律**硬失败**，不做"警告后继续"。
+$Target = Normalize-InstallTarget $Target
+if (-not $Target) {
+    Write-Host ""
+    Write-Host "目标目录无效，已中止。" -ForegroundColor Red
+    exit 1
+}
+if (-not (Test-SafeInstallTarget -Target $Target -RepoRoot $repoRoot)) {
+    Write-Host ""
+    Write-Host "已中止：目标目录不安全，未做任何改动。" -ForegroundColor Red
+    exit 1
+}
+
 # --- 卸载 ---
 if ($Uninstall) {
     Write-Step "卸载"
+
+    # ① **先**读安装元信息 —— 旧实现先删目录再读元信息，
+    #    结果元数据已经不存在，无法判断 PATH 是不是本工具加的。
+    $meta = $null
+    $metaPath = Join-Path $Target '.install-info.json'
+    if (Test-Path -LiteralPath $metaPath) {
+        try {
+            $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+        } catch {
+            Write-Warn2 "安装元信息已损坏（$($_.Exception.Message)）—— 无法判断 PATH 归属，将**保留** PATH 条目。"
+            $meta = $null
+        }
+    } else {
+        Write-Info "未找到安装元信息 .install-info.json"
+    }
+
+    # ② 路径元信息（不依赖当前 Git Bash 安装位置 —— 用户可能已经移动/升级过 Git）
+    $origBashBinDir = $null
+    $weAddedPath = $false
+    if ($meta) {
+        if ($meta.PSObject.Properties.Name -contains 'bashBinDir' -and $meta.bashBinDir) {
+            $origBashBinDir = $meta.bashBinDir
+        }
+        if ($meta.PSObject.Properties.Name -contains 'addedToPath' -and $meta.addedToPath -eq $true) {
+            $weAddedPath = $true
+        }
+    }
+
+    # ③ 删除目录 —— 必须是本工具管理的目录才删
+    $deleted = $false
     if (Test-Path -LiteralPath $Target) {
-        Remove-Item -LiteralPath $Target -Recurse -Force
-        Write-Ok "已删除 $Target"
+        if (Test-ManagedInstallDirectory -Target $Target) {
+            try {
+                Remove-Item -LiteralPath $Target -Recurse -Force
+                Write-Ok "已删除 $Target"
+                $deleted = $true
+            } catch {
+                Write-Err "删除失败：$($_.Exception.Message)"
+            }
+        } else {
+            Write-Err "该目录不是本工具的安装目录（缺少有效的 .install-info.json）—— 已**拒绝**递归删除。"
+            Write-Host "        如确认要删除，请手动处理：$Target" -ForegroundColor DarkGray
+        }
     } else {
         Write-Info "目标目录不存在，跳过"
     }
-    $gitBash = Get-GitBash
-    if ($gitBash) {
-        $binDir = Split-Path -Parent $gitBash
-        # 只有当初由本脚本添加的（且不是 Git for Windows 安装器自带的默认 PATH）才移除。
-        # 保守策略：仅当 PATH 里**只有这一条**是我们加的时才动它 —— 否则保留，
-        # 因为 Git Bash 目录通常对用户的其它工具也有用。
-        $metaPath = Join-Path $Target '.install-info.json'
-        $weAdded = $false
-        if (Test-Path -LiteralPath $metaPath) {
-            try {
-                $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
-                if ($meta.PSObject.Properties.Name -contains 'addedToPath' -and $meta.addedToPath -eq $true) {
-                    $weAdded = $true
-                }
-                elseif ($meta.PSObject.Properties.Name -contains 'bashBinDir' -and
-                        $meta.bashBinDir -and ($meta.bashBinDir.TrimEnd('\') -ieq $binDir.TrimEnd('\'))) {
-                    # 老版本元信息没有 addedToPath 字段：只有在 PATH 里**只出现一次**
-                    # 且是本脚本管理的目录时才移除，避免误删用户原有的配置
-                    $userPath = Get-UserPath
-                    $count = 0
-                    foreach ($p in $userPath) {
-                        if ($p.TrimEnd('\') -ieq $binDir.TrimEnd('\')) { $count++ }
-                    }
-                    if ($count -eq 1) { $weAdded = $true }
-                }
-            } catch { }
+
+    # ④ PATH 清理 —— 依据**原始元信息**，而不是当前探测到的 Git Bash 位置。
+    #    用户升级/移动了 Git for Windows 之后，当前 bash.exe 的目录已经变了，
+    #    但当初加进 PATH 的是老目录 —— 必须按元信息里的原始值清理。
+    if ($weAddedPath -and $origBashBinDir) {
+        $current = Get-UserPath
+        $present = $false
+        foreach ($p in $current) {
+            if ($p.TrimEnd('\') -ieq $origBashBinDir.TrimEnd('\')) { $present = $true; break }
         }
-        if ($weAdded) {
-            Set-UserPathEntries -Entries @() -Remove @($binDir)
-            Write-Ok "已从用户 PATH 移除 Git Bash 目录：$binDir"
+        if ($present) {
+            Set-UserPathEntries -Entries @() -Remove @($origBashBinDir)
+            Write-Ok "已从用户 PATH 移除 Git Bash 目录：$origBashBinDir"
         } else {
-            Write-Info "保留 PATH 中的 Git Bash 目录（它可能被你的其它工具依赖）"
-            Write-Host "        如需手动移除：$binDir" -ForegroundColor DarkGray
+            Write-Info "用户 PATH 中已无该条目，无需清理：$origBashBinDir"
         }
+    } elseif ($meta) {
+        # 元数据说不是本工具加的 → 保留（用户自己配的，别动）
+        Write-Info "保留 PATH 中的 Git Bash 目录（不是本工具添加的，或由用户自行配置）"
+        if ($origBashBinDir) {
+            Write-Host "        如需手动移除：$origBashBinDir" -ForegroundColor DarkGray
+        }
+    } else {
+        Write-Warn2 "没有可靠的安装元信息，**不改动** PATH（无法判断哪条是本工具加的）"
     }
+
     Write-Host ""
-    Write-Host "卸载完成。" -ForegroundColor Green
+    if ($deleted) {
+        Write-Host "卸载完成。" -ForegroundColor Green
+    } else {
+        Write-Host "卸载未删除任何文件（见上方原因）。" -ForegroundColor Yellow
+    }
     Write-Host ""
     exit 0
 }
@@ -322,34 +588,69 @@ try {
 # --- 2. 安装文件 ---
 Write-Step "2/5 安装 skill 文件"
 
-# 目标目录可能不存在（首次安装）—— 先建出来
+# 优先在**临时目录**里准备文件，全部成功后再搬到正式目录 ——
+# 避免中途失败留下"半安装"状态（文件拷了一半、元信息没写）。
+$staging = $null
+$items = @('SKILL.md', 'scripts', 'references', '.claude-plugin', 'LICENSE', 'README.md')
+try {
+    $staging = Join-Path ([System.IO.Path]::GetTempPath()) ("dr-stage-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $staging -Force | Out-Null
+
+    $copied = 0
+    foreach ($item in $items) {
+        $src = Join-Path $repoRoot $item
+        if (-not (Test-Path -LiteralPath $src)) {
+            Write-Warn2 "跳过（源不存在）：$item"
+            continue
+        }
+        $dst = Join-Path $staging $item
+        try {
+            Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+            $copied++
+            Write-Ok "已准备 $item"
+        } catch {
+            throw "准备 $item 失败：$($_.Exception.Message)"
+        }
+    }
+    if ($copied -eq 0) {
+        throw "没有任何文件被复制（源码仓库 $repoRoot 里找不到 skill 文件）"
+    }
+} catch {
+    Write-Err "准备安装文件失败：$($_.Exception.Message)"
+    if ($staging -and (Test-Path -LiteralPath $staging)) {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host ""
+    Write-Host "已中止：未修改目标目录。" -ForegroundColor Red
+    exit 1
+}
+
+# 正式目录：先建出来，再把 staging 的内容搬进去
 if (-not (Test-Path -LiteralPath $Target)) {
     try {
         New-Item -ItemType Directory -Path $Target -Force | Out-Null
         Write-Ok "已创建目标目录"
     } catch {
         Write-Err "无法创建目标目录 $Target ：$($_.Exception.Message)"
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
         exit 1
     }
 }
-
-$items = @('SKILL.md', 'scripts', 'references', '.claude-plugin', 'LICENSE', 'README.md')
 foreach ($item in $items) {
-    $src = Join-Path $repoRoot $item
-    if (-not (Test-Path -LiteralPath $src)) {
-        Write-Warn2 "跳过（源不存在）：$item"
-        continue
-    }
+    $src = Join-Path $staging $item
+    if (-not (Test-Path -LiteralPath $src)) { continue }
     $dst = Join-Path $Target $item
     try {
         if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
         Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
-        Write-Ok "已安装 $item"
     } catch {
         Write-Err "安装 $item 失败：$($_.Exception.Message)"
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
         exit 1
     }
 }
+Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+Write-Ok "skill 文件安装完成"
 
 # --- 3. 配置 PATH ---
 Write-Step "3/5 配置 PATH"
@@ -358,6 +659,15 @@ $addedToPath = $false
 if ($NoPath) {
     Write-Info "已按 -NoPath 跳过 PATH 修改"
     Write-Host "        Claude Code 仍可通过绝对路径调用脚本。" -ForegroundColor DarkGray
+} elseif ($Scope -eq 'AllUsers') {
+    # AllUsers 装到 ProgramData，但**不**改机器级 PATH ——
+    # 改机器级 PATH 需要管理员权限，而且会影响所有用户的会话；
+    # 静默地拿用户级 PATH 顶替同样是错的（那不是"所有用户"的配置）。
+    # 明确告知用户该怎么做。
+    Write-Info "AllUsers 模式：已安装到 $Target，但**未修改**任何 PATH。"
+    Write-Host "        机器级 PATH 需要管理员权限且会影响所有用户，本脚本不自动修改。" -ForegroundColor DarkGray
+    Write-Host "        如需让所有用户都能用，请由管理员把 Git Bash 目录加入系统 PATH：" -ForegroundColor DarkGray
+    Write-Host "          $binDir" -ForegroundColor DarkGray
 } else {
     $userPath = Get-UserPath
     $already = $false
@@ -376,6 +686,11 @@ if ($NoPath) {
 
 # --- 4. 写入安装元信息 ---
 Write-Step "4/5 写入安装元信息"
+# 元信息是卸载时唯一的依据 —— 必须写全：
+#   bashBinDir  原始的 Git Bash 目录（用户之后升级/移动了 Git，也要按这个清理 PATH）
+#   addedToPath 本次安装**是否真的**添加了 PATH 条目（卸载只删这一条）
+#   scope       安装作用域（User / AllUsers）
+#   targetDir   目标目录（卸载时校验"这个目录确实是本工具的"）
 $meta = [ordered]@{
     installedAt   = (Get-Date).ToString('o')
     version       = '0.1.0'
@@ -383,16 +698,21 @@ $meta = [ordered]@{
     bashPath      = $gitBash
     bashBinDir    = $binDir
     addedToPath   = $addedToPath
+    scope         = $Scope
     gitPath       = $gitExe
     pythonPath    = $pythonExe
     targetDir     = $Target
     psVersion     = $PSVersionTable.PSVersion.ToString()
 }
 try {
-    $meta | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Target '.install-info.json') -Encoding UTF8
+    # 用 UTF8（无 BOM）写。PS 5.1 的 -Encoding UTF8 会带 BOM，
+    # 而 ConvertFrom-Json 能读带 BOM 的文件，所以这里无碍；
+    # 但为保持与其他 JSON 一致，显式用 UTF8 并去掉 BOM。
+    $json = $meta | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText((Join-Path $Target '.install-info.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
     Write-Ok "已写入 .install-info.json"
 } catch {
-    Write-Warn2 "写入元信息失败（不影响功能）：$($_.Exception.Message)"
+    Write-Warn2 "写入元信息失败（不影响功能，但卸载时将无法自动清理 PATH）：$($_.Exception.Message)"
 }
 
 # --- 5. 自检 ---
