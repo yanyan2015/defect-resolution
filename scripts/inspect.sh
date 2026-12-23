@@ -78,7 +78,9 @@ printf '\n'
 # --- 版本归属（"这个 bug 在哪个版本修好的"）---
 version_attribution "$REPO" "$C"
 printf '\n=== 版本归属 ===\n'
-if [ -n "$FIRST_CONTAINING_TAG" ]; then
+if [ "$AMBIGUOUS_LINES" = "yes" ]; then
+  printf '首次包含该修复的发布版本: (存在多条发布线，逐线结果见下)\n'
+elif [ -n "$FIRST_CONTAINING_TAG" ]; then
   printf '首次包含该修复的发布版本: %s  (%s)\n' "$FIRST_CONTAINING_TAG" "$FIRST_CONTAINING_DATE"
   [ -n "$ALSO_CONTAINING_TAGS" ] && printf '其它发布线上的修复版本: %s\n' "$ALSO_CONTAINING_TAGS"
 else
@@ -178,9 +180,7 @@ fi
 echo
 echo "=== 「已修复代码」行落点（理想形态：候选YES / 父NO）==="
 if [ -n "$FIXED" ] && [ -f "$FIXED" ] && [ "${#PATHS[@]}" -gt 0 ]; then
-  # **遍历全部路径**，不是只看第一个。旧实现只取 ${PATHS[0]}，
-  # 修复落在第二个文件里时这一节会整段为空 —— 而这是判定"强候选"
-  # 最直接的证据，丢掉它等于把强候选降成弱候选。
+  # 遍历全部路径，跨文件修复也能展示落点
   for p in "${PATHS[@]}"; do
     CTXT=$(show_path "$C" "$p"); PTXT=$(show_path "$P" "$p")
     n=0; hits=0

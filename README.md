@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.1-blue?style=flat-square" alt="Version 0.1.1" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/git-2.20%2B-F05032?style=flat-square&logo=git&logoColor=white" alt="Git 2.20+" />
   <img src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.8+" />
@@ -169,7 +169,7 @@ git clone https://github.com/yanyan2015/defect-resolution.git ~/.claude/skills/d
 claude plugin install yanyan2015/defect-resolution
 ```
 
-需要：`git` 2.20+、`bash` 4+；`python` 3.8+ 可选（用于符号抽取器）。
+需要：`git` 2.20+、`bash` 3.2+；`python` 3.8+ 可选（用于符号抽取器）。
 
 </details>
 
@@ -243,7 +243,7 @@ Defect Resolution 会输出：
 出问题的地方：src/session.py 第 80-95 行
 ```
 
-私有仓库默认**零网络访问**，代码、报错内容、commit message 都不会离开你的机器。
+私有仓库在本地取证，脚本不主动联网；代码、报错内容、commit message 不会被发送到外部服务。需要显式关闭 Git 网络协议与 fetch 时使用 `acquire.sh --offline`（它不是操作系统级隔离）。
 
 ---
 
@@ -314,12 +314,23 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 
 **先定版本，再定提交。** 用户问的是"哪个版本修好的"，而发布版本序列是**离散的、可逐个检查的** —— 这是一个天然的粗筛粒度。先在版本维度上找到"bug 消失"的第一个版本，再在那个更窄的区间里做提交级取证。区间常常从几百个提交缩到个位数。
 
-**版本归属按拓扑，不按时间戳。** 一个修复可能被 `main` 和 `X.Y-stable` 两条发布线
-各自包含（backport），而 backport 的 tag 往往**打得更晚**。按时间戳排序会把两条线
-混成一串，于是"上一个版本"可能取到另一条分支上的 tag —— 给 stable 用户建议
-"升级到 v2.0.0"（一个只在 main 上存在的版本）。工具按 **first-parent 拓扑链**
-把 tag 分组成发布线，线内用祖先关系定序；存在多条发布线时**分别**给出归属并
-标记歧义，绝不跨线比较版本号。
+**版本归属按拓扑，不按时间戳。** annotated tag 先解引用到 commit；发布线由
+**first-parent 拓扑链**确定，普通 `merge-base --is-ancestor` 会把 merge 进来的
+维护分支错误并入主线。线内顺序由提交拓扑决定，tagger date 与拓扑相反、backport
+晚打 tag 都不影响结果。修复进入多条发布线时分别计算各自的首次包含版本并标记歧义，
+不跨线比较版本号。
+
+**版本判定区分“已验证”与“无法判断”。** 逐版本结果使用 `VERIFIED_BAD`、
+`VERIFIED_GOOD`、`UNKNOWN`；只有首个 `VERIFIED_GOOD` 之前全部为 `VERIFIED_BAD`
+且之后没有 `VERIFIED_BAD` 时才输出 `FIX_VERSION`。`BAD → UNKNOWN → GOOD`、
+`GOOD → BAD` 回归、缺少坏版本基线或多发布线分别由 `ATTRIBUTION_STATUS`
+（`UNKNOWN_GAP` / `REGRESSION` / `NO_VERIFIED_BAD` / `NO_VERIFIED_GOOD` /
+`MULTIPLE_RELEASE_LINES`）标识，并给出 `EARLIEST_VERIFIED_GOOD`、
+`LAST_VERIFIED_BAD`、`UNKNOWN_GAP` 与 `FIX_VERSION_RANGE`。
+
+**执行深度分层。** 快速模式用于已知修复 commit 的解释任务；标准模式执行版本判定、
+候选收集与静态验证；深度取证用于多候选、多发布线、merge / backport、跨文件或
+需要正式分析报告的场景。三种模式共用同一套脚本与算法。
 
 **行漂移免疫。** 报错里的行号属于**问题版本**；修复版本因为插入/删除行会整体位移。所以 blame 判定用**内容锚定**而不是行号筛选：把报错区的行内容逐行在修复版本里定位，得到锚定区间，再看区间内哪些行的归属提交落在候选范围内。这同时覆盖"改写报错行"和"在报错行前插入守卫"两种修复形态。
 
@@ -362,12 +373,22 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 
 ## 输出
 
-固定模板，四段式：**结论 → 证据链 → 解决机制 → 未确定项**。
+默认输出固定四段式模板：**结论 → 证据链 → 解决机制 → 未确定项**；需要面向他人交付时，可切换为完整分析报告（见本节末尾）。
 
 - **结论**：commit、所属版本、可信度（高/中/低）+ 依据
 - **证据链**：版本锚点 → 定位依据（blame / pickaxe / -L 具体命中）→ 语义筛选 → 交叉验证 → 其它佐证
 - **解决机制**：报错触发条件 → 变更内容 → 消除机制 → 反事实自检（只回退这一行，报错是否必然重现？）
 - **未确定项**：多候选时列出全部候选、各自可信度，以及一条可执行的区分建议
+
+**需要完整分析报告时**，可以要求技能输出深度模式（说「分析报告 / 详细报告 / 输出分析报告」，或在阶段 3 确认闸门勾选「顺便输出完整分析报告」）。报告面向未参与取证的人阅读（客户、开发人员、后续接手的支持工程师），适合直接作为问题分析报告交付，结构为五段：
+
+1. **问题现象描述** —— 现场观察与触发条件、环境信息、关键证据（日志原文 / 量化数据）、初步排查与已排除项
+2. **问题分析** —— 分层展开：现场日志分析 → 代码梳理 → 验证（本次取证执行的验证与现场调试证据分开写）→ 修复对照（高版本 / 社区 patch）
+3. **分析结果** —— 每个子问题一句话根因（条件 → 行为 → 后果）
+4. **解决方案** —— 分问题给出方案、影响范围、具体操作步骤、可信度与降级理由
+5. **后续计划与建议** —— 预防性建议、现场观察到的其它风险、未确定项与补验路径
+
+报告结构提炼自两篇分析报告样例（已脱敏，仅保留结构）；内容仍全部来自取证结果，并明确区分「本次取证执行的验证」与「用户提供的现场调试证据」，可信度与无法验证项照常标注。报告骨架由 `scripts/report.sh --report` 生成 —— 锚点卡、版本归属与 `VERIFY|` 行由脚本预填，模型只补叙述，避免誊写时放大可信度。
 
 **可信度判定**（不是拍脑袋，有明确门槛）：
 
@@ -387,21 +408,21 @@ skill 自带 8 个取证脚本，都可以直接单独调用。
 
 | 脚本 | 用途 | 关键选项 |
 |---|---|---|
-| `acquire.sh` | 阶段 0：获取仓库 | `--checkout` `--full` `--offline`（强制零网络） |
+| `acquire.sh` | 阶段 0：获取仓库 | `--dest` `--checkout` `--full` `--offline`（关闭 Git 网络协议与 fetch，非系统级隔离） |
 | `anchor.sh` | 阶段 1：版本锚点 | `--path` `--limit`；修复版本传 `-` 进入降级模式 |
-| `version_bisect.sh` | 阶段 1.5：**版本维度**判定 | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--tag-list` |
+| `version_bisect.sh` | 阶段 1.5：**版本维度**判定 | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
 | `extract_symbols.py` | 阶段 2：符号/关键词抽取 | `--kind syms\|greps\|paths` |
-| `collect.sh` | 阶段 2：六通道取证 | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` |
+| `collect.sh` | 阶段 2：六通道取证 | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` `--no-G` `--min-weight` |
 | `inspect.sh` | 阶段 3：候选语义卡片 + 版本归属 | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` |
-| `report.sh` | 最新版仍未修复时：社区 issue 草稿 / 修改建议 | 由 `version_bisect.sh` 自动调用，一般不直接执行 |
+| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` `--no-run` |
+| `report.sh` | 最新版仍未修复时：社区 issue 草稿 / 修改建议；`--report` 生成完整分析报告骨架（预填锚点卡 / 版本归属 / VERIFY 行） | 常规草稿由 `version_bisect.sh` 自动调用；`--report` 在阶段 6 写报告前调用 |
 
 **判据三态约定**（`version_bisect.sh` 与 `verify.sh` 完全一致）：
 
 | 退出码 | 判定 | 含义 |
 |:---:|---|---|
-| `0` | BAD | 缺陷仍然存在 |
-| `1` | GOOD | 缺陷已经消失 |
+| `0` | VERIFIED_BAD | 缺陷仍然存在 |
+| `1` | VERIFIED_GOOD | 缺陷已经消失 |
 | `125` | UNKNOWN | 显式跳过：该版本无法判断 |
 | 其它 | UNKNOWN | 非预期退出码 —— **不能**当成已修复 |
 
@@ -533,6 +554,7 @@ bash "$S/version_bisect.sh" <repo> v1.0.0 - --path src/foo.c --contains 'strcpy(
 - **上游 rebase / squash 会抹掉原始提交。** 修复被压扁后原始 commit 不存在了，此时只能给出"包含该修复的首个发布 tag"，并在可信度里说明。
 - **没有复现命令就没有真实 bisect。** 静态证据只能排除"更早的等价修复"，不能证明原报错真的消失 —— 结论里会如实标注，可信度封顶「中」。
 - **修复不在报错文件里时信号很弱。** 改 Makefile、头文件、依赖 pin、CI 配置的场景，通道 6 只能给出权重 1 的弱线索，需要人工确认。
+- **UNKNOWN 不会被当作已修复。** 判据命令返回非预期退出码或超时，版本状态为 UNKNOWN；`BAD → UNKNOWN → GOOD` 只给出可能的修复区间，不输出确定的 `FIX_VERSION`。
 - **版本判定依赖发布标签。** 项目不打 tag、用 release 分支发版、或"版本"对应 tarball 而非 git tag 时，无法给出发布版本号 —— 此时只给 commit 与分支，并如实说明。
 - **同一 bug 可能有多个修复。** 主干和 `X.Y-stable` 各自修一次（backport）时，skill 会给出两个候选并标明各自适用的分支与版本。
 - **只覆盖 Git。** Mercurial / SVN 的历史无法直接分析。

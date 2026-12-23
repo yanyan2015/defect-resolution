@@ -1,199 +1,99 @@
-# 版本归属：这个 bug 在哪个版本修好的？
+# 版本归属与发布线
 
-主场景的核心问题。回答它需要区分三个不同的概念，混淆它们会给出**错误答案**。
+回答“这个 bug 在哪个版本修好的”需要区分：
 
----
-
-## 三个概念
-
-| 概念 | 含义 | 正确算法 |
+| 概念 | 定义 | 用途 |
 |---|---|---|
-| **最近上游 tag** | `git describe --tags --abbrev=0 <fix>` | ❌ **不能用来回答这个问题** |
-| **首次包含修复的发布版本** | 最早的、已包含该修复的 tag | ✅ 这是要回答的 |
-| **最后一个仍含缺陷的版本** | 最早的、尚未包含该修复的 tag | ✅ 配套给出 |
+| 最近上游 tag | `git describe --tags --abbrev=0 <commit>` | 仅用于定位，不能当作修复版本 |
+| 首次包含修复的发布版本 | 同一发布线上最早包含修复 commit 的 tag | 修复版本 |
+| 上一个仍含缺陷的版本 | 同一发布线上紧邻修复版本之前的 tag | 升级建议的起点 |
 
-### 为什么 `git describe` 是错的
+`git describe` 返回最近的可达祖先 tag；修复落在两个 tag 之间时，它给出的是上一个仍带缺陷的版本。
 
-```bash
-$ git log --oneline --decorate
-  aaa1111 (HEAD -> main, tag: v2.0.0) later work
-  bbb2222 fix: guard NULL before strcpy     <- 修复在这里
-  ccc3333 (tag: v1.0.0) v1.0.0: initial     <- 这里还有 bug
+## 数据结构与统一算法
 
-$ git describe --tags --abbrev=0 bbb2222
-v1.0.0          # ← 错！v1.0.0 是有 bug 的版本
-```
+实现位于 `scripts/lib.sh`，`anchor.sh`、`version_bisect.sh`、`inspect.sh`、`verify.sh`、`report.sh` 复用同一套函数。
 
-`git describe` 找的是**最近的可达祖先 tag**，而不是"包含它的最早 tag"。修复落在两个 tag 之间时，它给出的是**上一个** tag —— 恰恰是那个还带着 bug 的版本。
+1. **tag 解引用到 commit**：`list_release_tags` 读取 `refs/tags`，annotated tag 取 `^{commit}` 对应的 commit；指向 blob/tree 的 tag 不是发布版本，忽略。每个 tag 的 commit 必须确定后才参与祖先判断。
+2. **发布线**：从每个 first-parent 意义上的最大 tag commit（tip）出发，沿 `git rev-list --first-parent <tip>` 收集链上的 tag，顺序为新到旧。两条 tag 同线当且仅当它们的 commit 存在 first-parent 祖先关系，不能只用普通 `merge-base --is-ancestor`。
+3. **线内定序**：顺序完全由提交拓扑决定，不使用 creatordate。tagger date 与拓扑相反、backport 晚打 tag 都不影响结果。同一 commit 上的多个 tag 全部保留，按 tag 名确定性排序。
+4. **首次包含**：在一条发布线上，沿新→旧查找包含修复 commit 的 tag（tag 的 commit 是修复 commit 的后代）。最早包含的位置即该线的修复版本，其后第一个不含修复的 tag 即上一个缺陷版本。没有 tag 或 tag 不包含修复时返回空。
+5. **多发布线**：`merge` 把维护分支合入主干后，两条线仍分别计算。同一修复进入多条发布线时每条线给出自己的首次包含版本；结果不同则 `AMBIGUOUS_LINES=yes`，`FIRST_CONTAINING_TAG` 留空，逐线结果写入 `RELEASE_LINES`，不得跨线比较版本号。
 
-用这个结果回答"在哪个版本修好的"，会得到「v1.0.0 就修好了」这种荒谬结论。
+## 输出字段
 
-### 正确算法：分支感知 + 拓扑定序
+版本归属（`version_attribution`）：
 
-单纯"遍历所有 tag，取最早包含该修复的那个"还是不够 —— 因为
-**不同分支上的 tag 没有先后关系**。最常见的踩坑：
+| 变量 | 含义 |
+|---|---|
+| `FIRST_CONTAINING_TAG` / `FIRST_CONTAINING_DATE` | 发布线唯一时的首次包含版本与 creatordate |
+| `PREVIOUS_TAG` | 同发布线上紧邻的上一个缺陷版本 |
+| `ALSO_CONTAINING_TAGS` | 其它发布线各自的首次包含版本 |
+| `RELEASE_LINES` | 每条包含修复的发布线明细（tip、修复版本、上一个缺陷版本） |
+| `AMBIGUOUS_LINES` | `yes` 表示多条发布线结果不同 |
+| `RELEASE_LINE_COUNT` | 包含修复的发布线条数 |
+| `BRANCHES_CONTAINING` | 包含修复的分支 |
 
-```
-main         (开发)     ─────────────► v3.0.0
-                          fix
-X.Y-stable  (维护)     ───fix──► v2.9.1
-```
+版本维度判定（`version_bisect.sh`）把每个版本的状态区分为 `VERIFIED_BAD`、`VERIFIED_GOOD`、`UNKNOWN`。归约字段：
 
-问「stable 分支上那个 backport 修复的上一个版本是什么」时，如果按
-**时间戳**或**全局排序**去找，很容易取到 `v3.0.0` —— 一个主线版本。
-给 stable 用户的升级建议于是变成"升到 v3.0.0"，而那条分支根本没有 v3.0.0。
+| 字段 | 含义 |
+|---|---|
+| `ATTRIBUTION_STATUS` | `VERIFIED` / `UNKNOWN_GAP` / `NO_VERIFIED_BAD` / `NO_VERIFIED_GOOD` / `REGRESSION` / `MULTIPLE_RELEASE_LINES` |
+| `FIX_VERSION` | 仅在 `ATTRIBUTION_STATUS=VERIFIED` 时非空：首个 `VERIFIED_GOOD` 之前全部为 `VERIFIED_BAD`，且之后没有 `VERIFIED_BAD` |
+| `EARLIEST_VERIFIED_GOOD` | 序列中最早已验证修复的版本（即使存在缺口或回归） |
+| `LAST_VERIFIED_BAD` | 序列中最后一个已验证仍含缺陷的版本 |
+| `UNKNOWN_GAP` | 最早 GOOD 之前无法判定的版本（无 GOOD 时列出所有 UNKNOWN） |
+| `FIX_VERSION_RANGE` | 由最后已验证坏版本到最早已验证好版本构成的候选区间 |
+| `REGRESSION` / `REGRESSION_VERSIONS` | GOOD 之后再次出现 VERIFIED_BAD 时标记 |
 
-所以算法分三步：
+状态判定示例：
 
-**① 把 tag 分组到"发布线"**
+| 版本状态序列 | ATTRIBUTION_STATUS | FIX_VERSION |
+|---|---|---|
+| BAD → GOOD | `VERIFIED` | GOOD |
+| BAD → BAD → GOOD | `VERIFIED` | GOOD |
+| BAD → UNKNOWN → GOOD | `UNKNOWN_GAP` | 空，区间为 BAD..GOOD |
+| UNKNOWN → GOOD | `NO_VERIFIED_BAD` | 空 |
+| GOOD → GOOD | `NO_VERIFIED_BAD` | 空 |
+| BAD → UNKNOWN → UNKNOWN | `NO_VERIFIED_GOOD` | 空 |
+| BAD → GOOD → BAD | `REGRESSION` | 空 |
 
-两个 tag 同线 ⟺ 它们的 commit 互为祖先（同一条 first-parent 链上）：
+多发布线时脚本输出 `RELEASE_LINE_COUNT`、每条线的 `LINE_i_*` 字段，以及顶层 `ATTRIBUTION_STATUS=MULTIPLE_RELEASE_LINES` 与空 `FIX_VERSION`。
 
-```bash
-git merge-base --is-ancestor <tagA-commit> <tagB-commit>
-```
+## 输出示例
 
-**② 线内用拓扑定序，不用时间戳**
+单发布线：
 
-沿 first-parent 链，git 会把链上所有带装饰（tag / branch）的提交
-按**拓扑顺序**（新→旧）列出：
-
-```bash
-git log --first-parent --simplify-by-decoration --format='%H' <tip>
-```
-
-再对每个 commit 用 `git tag --points-at` 反查它上面的 tag 名
-（这样 tag 名里含空格或逗号也不会切错）。
-
-**③ 取"最后一个"包含修复的 tag**
-
-序列是"新→旧"，所以越靠后 = 越早。**最后**一个包含修复的 tag
-才是"首次包含该修复的发布版本"（最早的含修复版本）。
-"上一个仍含缺陷的版本"则是它**之后**（更旧）的第一个不含修复的 tag。
-
-> ⚠ 取第一个是错的 —— 会得到"最新的含修复版本"。修复落在中间版本时，
-> 那会把 v2.0.0 说成"修复版本"，而真正修好的是 v1.1.0。
-
-**④ 多条发布线时分别给出归属**
-
-同一个 commit 可能同时被 main 与 stable 包含。这时两条线**各自**算出
-自己的版本归属，并明确标记"存在多条发布线" —— 绝不跨线比较版本号，
-也不猜。
-
-`lib.sh` 的 `version_attribution()` 实现了这个逻辑，
-`inspect.sh` 与 `verify.sh` 都会打印结果：
-
-```
-=== 版本归属 ===
+```text
 首次包含该修复的发布版本: v1.1.0  (2026-11-16)
 上一个发布版本（仍含此缺陷）: v1.0.0
-  发布线 1: 修复版本=v1.1.0  上一个含缺陷版本=v1.0.0
-描述用的最近 tag:          v1.0.0   <- 仅供定位，不要当作"修复版本"
+  发布线 1（tip v1.1.0）: 修复版本=v1.1.0  上一个含缺陷版本=v1.0.0
 ```
 
-多线时：
+多发布线：
 
-```
-=== 版本归属 ===
-首次包含该修复的发布版本: v3.0.0  (2026-03-02)
-其它发布线上的修复版本: v2.9.1
-上一个发布版本（仍含此缺陷）: v2.9.0
+```text
+首次包含该修复的发布版本: (存在多条发布线，逐线结果见下)
 ⚠ 该修复被**多条发布线**包含（主干 + 维护分支），各线版本归属如下：
-  发布线 1: 修复版本=v3.0.0  上一个含缺陷版本=v2.9.0
-  发布线 2: 修复版本=v2.9.1  上一个含缺陷版本=v2.8.4
-  注意：不同发布线的版本号不可直接比较。
-        请确认用户实际使用的是哪条发布线，再给出升级建议。
-        包含该修复的分支: main,stable-2.9
+  发布线 1（tip v1.0.1）: 修复版本=v1.0.1  上一个含缺陷版本=v1.0.0
+  发布线 2（tip v2.0.0）: 修复版本=v2.0.0  上一个含缺陷版本=v1.0.0
 ```
-
-### 日期语义
-
-用 **tag 的 creatordate**（打标签的时间），不是 commit 的 author date ——
-cherry-pick / backport 会保留原 author date，用它排序会把多年前的
-backport 排错位。
-
----
 
 ## 配套检查
 
 ```bash
-# 修复在哪些分支上？—— 判断它是否进了主干
-git branch -a --contains <fix>
-
-# 哪些发布版本包含此修复？
-git tag --contains <fix>
-
-# 该修复是否被 cherry-pick / backport 过？（同一 bug 可能有多个修复 commit）
-git log --all --oneline --grep='<issue 号>' -S'<符号>'
-git log --all --cherry-mark --left-right --oneline <main>...<stable>
+git -C <repo> branch -a --contains <fix>      # 修复在哪些分支
+git -C <repo> tag --contains <fix>            # 哪些 tag 包含修复
+git -C <repo> log --all --oneline --grep='<issue>' -S'<符号>'
+git -C <repo> log --all --oneline --cherry-pick --left-right <main>...<stable>
 ```
 
-> **同一个 bug 在两条分支上的两个 commit 不是同一个 commit** ——
-> 即使 message 与 diff 都几乎一样，它们仍是两个独立的 commit。
-> 报告结论时必须分别给出各自的 sha、所属分支与版本归属。
-> `git patch-id` 可以用来判断两个 diff 是否**内容等价**，但那是
-> "等价证据"，不是"同一个 commit"。
+同一个 bug 在主干与维护分支上可能有两个不同的 commit（backport / cherry-pick）。`git patch-id` 只能说明 diff 内容等价，不能说明祖先包含关系；报告时分别给出各 commit 的 sha、分支与版本归属。
 
+## 常见仓库形态
 
----
-
-## 开源项目的真实复杂性
-
-### 1. 维护分支
-
-大多数开源项目有两条线：
-
-```
-main         (开发)     ──────┬───────► v3.0.0
-                          fix
-X.Y-stable  (维护)     ───fix──► v2.9.1
-```
-
-同一个修复可能有**两个 commit**：
-
-- `main` 上的原始修复
-- `X.Y-stable` 上的 backport（cherry-pick，message 常带 `[2.9]` 或 `backport`）
-
-此时应给出**两个候选**，各自标明分支与版本：
-
-> 修复 commit `aaa1111`（main，首次包含于 v3.0.0）；backport `bbb2222`（2.9-stable，首次包含于 v2.9.1）。2.9.1 用户需要的是后者。
-
-### 2. 修复只在一侧
-
-如果修复只在 `X.Y-stable` 上，主干还没有 —— 那么"升级到最新版本"并不能解决用户的 bug。结论里必须点明这一点，否则用户会误以为升到最新版就好了。
-
-### 3. 没有 tag 的项目
-
-很多项目用 release 分支而非 tag 发版，或者 tag 命名不统一（`v1.2.3` / `1.2.3` / `release-1.2.3` / `2024.01.15`）。
-
-此时：
-
-```bash
-git tag -l | grep 1.2.3      # 模糊匹配
-git branch -a | grep release  # 找发布分支
-git log --oneline --grep='1\.2\.3'  # message 里带版本号
-```
-
-如果实在找不到发布标记，结论里写「该仓库无发布标签，无法给出发布版本号，只能定位到 commit `<hash>` 与分支 `<branch>`」—— 而不是硬套一个 `nearest_tag`。
-
-### 4. 快照式发行版
-
-有些项目的"版本"对应的是 tarball/zip 下载，而不是 git tag。这种情况下 git 历史里的 commit 与"用户下载的版本"没有一一对应关系。应如实说明无法把 commit 映射到发行版。
-
----
-
-## 与取证流程的衔接
-
-版本归属不是独立的一步，而是取证结论的**组成部分**：
-
-```
-阶段 1  建立锚点（A=问题版本, B=用户认为修好的版本）
-         └─ 输出 TAG_SEQUENCE：区间内的发布版本序列
-              → 提醒：修复可能落在其中任一个，不一定是 B
-阶段 2-3  定位候选 commit
-阶段 4  方法 D：版本归属确认
-         └─ 首次包含修复的发布版本 + 上一个仍含缺陷的版本
-阶段 6  输出：修复版本 + 修复 commit + 可信度
-```
-
-**为什么阶段 1 要输出版本序列**：因为用户给的"修复版本"通常只是"我确认这个版本是好的"，修复可能早在中间某个版本就合入了。如果不提醒，agent 会把候选范围当成"最后一次发布前的所有改动"，浪费取证精力在无关提交上。
+- 维护分支与主干各自发版：按 `good` 所在发布线处理版本序列；`--all-versions` 可同时列出多条线。
+- 修复只进入维护分支：结论需说明升级到主干最新版不一定包含该修复。
+- 仓库没有 tag：无法给出发布版本号，只能给出 commit 与分支；可用 `git log --oneline --grep='1\.2\.3'` 或 release 分支辅助定位。
+- 版本对应 tarball / zip 而非 tag：如实说明 commit 与发行版之间没有可验证的映射。
+- 同一 commit 有多个 tag：全部进入序列，首次修复版本按 tag 名升序选规范名称；其余 tag 可在序列中看到。

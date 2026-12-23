@@ -24,6 +24,7 @@ require_git_repo() {
 require_commit() {
   local repo="$1" what="$2"
   [ -n "$what" ] || die "缺少 $2 参数"
+  case "$what" in -*) die "$2 不能以 '-' 开头（避免被当作 git 选项）: $what" ;; esac
   git -C "$repo" rev-parse --verify --quiet "${what}^{commit}" >/dev/null 2>&1 \
     || die "$2 无法解析为 commit: $what"
 }
@@ -32,6 +33,8 @@ require_commit() {
 resolve_ref() {
   local repo="$1" ref="$2" out
   [ -n "$ref" ] || return 1
+  # 以 '-' 开头的输入会破坏 git 选项解析（--upload-pack 之类），一律拒绝
+  case "$ref" in -*) return 1 ;; esac
   if out=$(git -C "$repo" rev-parse --verify --quiet "${ref}^{commit}"); then
     printf '%s\n' "$out"; return 0
   fi
@@ -83,132 +86,332 @@ cnt() {
 short_sha() { git -C "$1" rev-parse --short "$2" 2>/dev/null; }
 
 # ---------------------------------------------------------------------------
-# 版本归属：修复 commit 首次出现在哪个发布版本里？
+# 版本序列、发布线与版本归属
 #
-# 注意：`git describe --tags --abbrev=0 <commit>` 返回的是**最近的上游 tag**，
-# 对「修复落在两个 tag 之间」的情况会给出**上一个** tag —— 也就是那个
-# 还带着 bug 的版本。回答「这个 bug 在哪个版本修好的」时这是错的。
+# 术语：
+#   * release tag —— 能解引用到 commit 的 tag。annotated tag 必须先落到
+#     ^{commit}；指向 blob/tree 的 tag 不是发布版本，跳过。
+#   * release line（发布线）—— 从某个 tag 出发沿 first-parent 链得到的版本序列。
+#     维护分支与主干即使通过 merge 汇合，也仍是两条发布线。
+#   * tag 包含 commit —— tag 指向的 commit 是目标 commit 的后代（普通祖先关系）。
 #
-# 正确算法：找出所有 tag 中**包含**该 commit 的最早发布版本。
-#   "包含" = 该 tag 的 commit 是修复 commit 的后代（修复已合入该发布分支）。
-#
-# 日期语义：用 **tag 的 creatordate**（打标签的时间），不是 commit 的 author
-# date —— cherry-pick / backport 会保留原 author date，用它排序会把多年前的
-# backport 排错位。
-#
-# 【分支感知】—— 一个 commit 可能同时被 main 与 stable-1.0 两条发布线包含，
-# 而 stable-1.0 的 tag creatordate 可能比 main 的还早（backport 常常晚打 tag）。
-# 单纯按 creatordate 排序会把两个**不同发布线**的版本混成一串，
-# 于是"上一个版本"可能取到另一条分支上的 tag —— 给出完全错误的升级建议。
-#
-# 因此这里的顺序一律由 **Git 提交拓扑**决定：
-#   1. 先确定"发布线"（release line）：以修复 commit 所在的 first-parent 链为骨架；
-#   2. 同一条发布线内的 tag 用祖先关系排序（祖先 = 更早），不用时间；
-#   3. 不同发布线之间**不做**先后比较 —— 各自独立给出版本归属。
-# 无法唯一判断时输出 ambiguous，而不是猜一个。
+# 顺序一律由提交拓扑决定，不使用 creatordate：
+#   * 同一条 first-parent 链内，靠前 = 更新、靠后 = 更早；
+#   * 不同发布线之间不比较先后。
 # ---------------------------------------------------------------------------
 
-# 输出所有 tag（名字 + commit），按 tag 的 creatordate 从旧到新
-list_tags() {
-  local repo="$1"
-  git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' \
-    --sort=creatordate refs/tags 2>/dev/null
+# 解析 tag 名（或 refs/tags/...）到 commit。失败返回 1。
+resolve_tag_commit() {
+  local repo="$1" tag="$2" ref
+  [ -n "$tag" ] || return 1
+  case "$tag" in
+    refs/tags/*) ref="$tag" ;;
+    *)           ref="refs/tags/$tag" ;;
+  esac
+  git -C "$repo" rev-parse --verify --quiet "${ref}^{commit}" 2>/dev/null
 }
 
-# 该 commit 是否已被 tag 包含（tag 是它的后代）
+# 兼容旧函数名
+tag_commit() { resolve_tag_commit "$@"; }
+
+# tag 的 creatordate（仅用于展示，不参与排序）
+tag_date() {
+  local repo="$1" tag="$2" ref
+  case "$tag" in
+    refs/tags/*) ref="$tag" ;;
+    *)           ref="refs/tags/$tag" ;;
+  esac
+  git -C "$repo" for-each-ref --format='%(creatordate:short)' "$ref" 2>/dev/null
+}
+
+# 列出所有可用的发布 tag。输出：tag<TAB>commit<TAB>date
+# 只发一次 for-each-ref；annotated tag 取解引用后的 commit。
+list_release_tags() {
+  local repo="$1" out="${2:-}"
+  local td
+  td=$(mktmpdir)
+  git -C "$repo" for-each-ref \
+    --format='%(refname:short)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)%09%(creatordate:short)' \
+    refs/tags 2>/dev/null \
+  | awk -F'\t' -v OFS='\t' '
+      {
+        name=$1; otype=$2; oname=$3; dtype=$4; dname=$5; date=$6
+        if (otype == "commit") { print name, oname, date; next }
+        if (otype == "tag" && dtype == "commit") { print name, dname, date; next }
+        # 嵌套 annotated tag 或 tag→非 commit 对象：交给 bash 逐个解引用
+        if (otype == "tag") { print name, "__DR_PEEL__", date; next }
+      }' > "$td/raw"
+  : > "$td/out"
+  local name commit date
+  while IFS=$'\t' read -r name commit date; do
+    [ -n "$name" ] || continue
+    if [ "$commit" = "__DR_PEEL__" ]; then
+      commit=$(resolve_tag_commit "$repo" "$name") || continue
+    fi
+    printf '%s\t%s\t%s\n' "$name" "$commit" "$date" >> "$td/out"
+  done < "$td/raw"
+  if [ -n "$out" ]; then
+    cp "$td/out" "$out"
+  else
+    cat "$td/out"
+  fi
+  rm -rf "$td" 2>/dev/null || true
+  return 0
+}
+
+# 兼容旧调用：输出 tag<TAB>commit（已解引用，不再按 creatordate 排序）
+list_tags() {
+  list_release_tags "$1" | awk -F'\t' -v OFS='\t' '{print $1, $2}'
+}
+
+# 该 tag 是否包含 commit（tag 的 commit 是目标 commit 的后代）
 tag_contains() {
-  local repo="$1" tag="$2" sha="$3"
-  local tcommit
-  tcommit=$(git -C "$repo" rev-parse --verify --quiet "${tag}^{commit}") || return 1
+  local repo="$1" tag="$2" sha="$3" tcommit
+  tcommit=$(resolve_tag_commit "$repo" "$tag") || return 1
   git -C "$repo" merge-base --is-ancestor "$sha" "$tcommit" 2>/dev/null
 }
 
-# --- 发布线（release line）建模 ------------------------------------------------
-#
-# 概念：一个"发布线" = 从某个 tag 出发，沿 **first-parent 链**追溯所经过的 tag 序列。
-# 主线（main/master）与各维护分支（stable-X.Y）通常是不同的发布线。
-#
-# 实现要点：
-#   * `git log --first-parent --simplify-by-decoration <tip>` 列出 first-parent 链上
-#     所有"带装饰"的提交（tag / branch），并**保持拓扑顺序**（新→旧）。
-#     这就是一条发布线上的 tag 序列 —— 完全不依赖时间戳。
-#   * 但 `%D` 里 tag 名与 branch 名混在一起，且用 ", " 分隔 —— tag 名本身含逗号
-#     或空格时无法安全切分。所以改用 `--format='%H'` 拿到 commit，
-#     再用 `git tag --points-at <commit>` 反查该 commit 上的 tag（git 支持
-#     附注 tag 的 --points-at，结果可靠）。
-#   * 所有 tag 列表一律走**文件**（每行一个 tag），不用空格分隔的字符串 ——
-#     tag 名允许含空格与通配符。
-
-# 临时工作目录（供 lib.sh 内部的中间文件使用）
-DR_TMP=""
-dr_tmpdir() {
-  if [ -z "$DR_TMP" ] || [ ! -d "$DR_TMP" ]; then
-    DR_TMP=$(mktemp -d 2>/dev/null) || DR_TMP="${TMPDIR:-/tmp}/dr-lib-$$-$RANDOM"
-    mkdir -p "$DR_TMP"
-  fi
-  printf '%s\n' "$DR_TMP"
+# A 是否在 B 的 first-parent 链上（含 A == B）
+is_first_parent_ancestor() {
+  local repo="$1" a="$2" b="$3"
+  [ -n "$a" ] && [ -n "$b" ] || return 1
+  [ "$a" = "$b" ] && return 0
+  git -C "$repo" merge-base --is-ancestor "$a" "$b" 2>/dev/null || return 1
+  git -C "$repo" rev-list --first-parent "$b" 2>/dev/null | grep -qxF -- "$a"
 }
 
-# 取 tag 指向的 commit（附注 tag 要解引用到 ^{commit}）
-tag_commit() {
-  local repo="$1" tag="$2"
-  git -C "$repo" rev-parse --verify --quiet "${tag}^{commit}" 2>/dev/null
-}
-
-# tag 的 creatordate（YYYY-MM-DD）—— 用 tag 对象自身的日期，不看 commit 的 author date
-tag_date() {
-  local repo="$1" tag="$2"
-  git -C "$repo" for-each-ref --format='%(creatordate:short)' "refs/tags/$tag" 2>/dev/null
-}
-
-# 判断两个 tag 是否在**同一条发布线**上。
-#
-# 同线 = 两者的 commit 在同一条 first-parent 链上（互为祖先）。
-# 异线 = 各自在不同分支上（互不为祖先）。
-# 用 first-parent 链判定，避免 merge 把两条线错误地连起来。
+# 两个 tag 是否在同一条发布线（互为 first-parent 祖先关系）。
+# 注意：普通 merge-base --is-ancestor 会把被 merge 进来的维护分支
+# 错误地并入主线，这里必须用 first-parent 关系。
 same_release_line() {
   local repo="$1" tag_a="$2" tag_b="$3"
   local ca cb
-  ca=$(tag_commit "$repo" "$tag_a") || return 1
-  cb=$(tag_commit "$repo" "$tag_b") || return 1
+  ca=$(resolve_tag_commit "$repo" "$tag_a") || return 1
+  cb=$(resolve_tag_commit "$repo" "$tag_b") || return 1
   [ -n "$ca" ] && [ -n "$cb" ] || return 1
-  git -C "$repo" merge-base --is-ancestor "$ca" "$cb" 2>/dev/null && return 0
-  git -C "$repo" merge-base --is-ancestor "$cb" "$ca" 2>/dev/null && return 0
+  if is_first_parent_ancestor "$repo" "$ca" "$cb"; then return 0; fi
+  if is_first_parent_ancestor "$repo" "$cb" "$ca"; then return 0; fi
   return 1
 }
 
-# 生成一条发布线上的 tag 列表（新→旧，拓扑序），写入文件 $2。
-#
-# tip：发布线的末端（通常是该线上最新的 tag 的 commit）
-# 用 `git log --first-parent --simplify-by-decoration` 拿到 first-parent 链上的
-# 装饰点，再对每个 commit 用 `git tag --points-at` 反查 tag 名。
-release_line_tags() {
-  local repo="$1" tip="$2" out="$3"
-  : > "$out"
-  [ -n "$tip" ] || return 0
-  local c
-  while read -r c; do
+# 找出所有发布线的末端（first-parent 意义上的最大 tag commit）。
+# 输入 tagsfile 来自 list_release_tags；输出 tip_tag<TAB>tip_commit。
+release_line_tips() {
+  local repo="$1" tagsfile="$2" out="$3"
+  local td
+  td=$(mktmpdir)
+  cut -f2 "$tagsfile" | awk '!seen[$0]++' > "$td/commits"
+  : > "$td/covered"
+  : > "$td/tips"
+
+  local c tag
+  while IFS= read -r c; do
     [ -n "$c" ] || continue
-    local tg
-    while read -r tg; do
-      [ -n "$tg" ] || continue
-      printf '%s\n' "$tg" >> "$out"
-    done < <(git -C "$repo" tag --points-at "$c" 2>/dev/null)
-  done < <(git -C "$repo" log --first-parent --simplify-by-decoration \
-             --format='%H' "$tip" 2>/dev/null)
+    # 已经在某条已处理链上 → 它是别人的 first-parent 祖先，不是末端
+    if grep -qxF -- "$c" "$td/covered" 2>/dev/null; then continue; fi
+    git -C "$repo" rev-list --first-parent "$c" 2>/dev/null > "$td/chain" || : > "$td/chain"
+    [ -s "$td/chain" ] || continue
+    # 新链若包含已有 tip，说明那个 tip 其实是祖先，撤掉它
+    awk -F'\t' -v cf="$td/chain" '
+      BEGIN { while ((getline l < cf) > 0) in_chain[l]=1 }
+      !($2 in in_chain)
+    ' "$td/tips" > "$td/tips.new"
+    mv "$td/tips.new" "$td/tips"
+    tag=$(awk -F'\t' -v c="$c" '$2 == c { print $1; exit }' "$tagsfile")
+    printf '%s\t%s\n' "$tag" "$c" >> "$td/tips"
+    # 只记录 tag commit，covered 文件不会随仓库大小膨胀
+    grep -Fxf "$td/commits" "$td/chain" >> "$td/covered" 2>/dev/null || true
+  done < "$td/commits"
+
+  LC_ALL=C sort -t "$(printf '\t')" -k1,1 "$td/tips" > "$out"
+  rm -rf "$td" 2>/dev/null || true
+  return 0
+}
+
+# 生成一条发布线上的 tag 序列（新→旧）。输出：tag<TAB>commit<TAB>date
+release_line_tags() {
+  local repo="$1" tip="$2" out="$3" tagsfile="${4:-}"
+  local td tf
+  td=$(mktmpdir)
+  tf="$td/tags"
+  if [ -n "$tagsfile" ] && [ -s "$tagsfile" ]; then
+    cp "$tagsfile" "$tf"
+  else
+    list_release_tags "$repo" "$tf"
+  fi
+  : > "$out"
+  [ -n "$tip" ] || { rm -rf "$td" 2>/dev/null || true; return 0; }
+  git -C "$repo" rev-list --first-parent "$tip" 2>/dev/null > "$td/chain" || : > "$td/chain"
+  awk -F'\t' -v OFS='\t' '
+    NR == FNR { order[$1]=FNR; next }
+    ($2 in order) { print order[$2], $1, $2, $3 }
+  ' "$td/chain" "$tf" \
+  | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2 \
+  | cut -f2- > "$out"
+  rm -rf "$td" 2>/dev/null || true
+  return 0
+}
+
+# 在一条新→旧的发布线里找首次包含指定 commit 的 tag。
+# 输入：linefile（release_line_tags 输出）、contained（包含该 commit 的 tag 名，每行一个）
+# 输出：first_tag<TAB>first_commit<TAB>first_date<TAB>previous_tag
+# 找不到返回 1。
+find_first_fixed_release() {
+  local linefile="$1" contained="$2"
+  local first_tag="" first_commit="" first_date="" prev=""
+  local tag commit date
+  while IFS=$'\t' read -r tag commit date; do
+    [ -n "$tag" ] || continue
+    if grep -qxF -- "$tag" "$contained" 2>/dev/null; then
+      if [ -z "$first_commit" ]; then
+        first_tag="$tag"; first_commit="$commit"; first_date="$date"
+      elif [ "$commit" != "$first_commit" ]; then
+        # 序列新→旧：越靠后越早，覆盖为更早的边界
+        first_tag="$tag"; first_commit="$commit"; first_date="$date"
+        prev=""
+      fi
+    elif [ -n "$first_commit" ] && [ -z "$prev" ]; then
+      prev="$tag"
+    fi
+  done < "$linefile"
+  [ -n "$first_tag" ] || return 1
+  printf '%s\t%s\t%s\t%s\n' "$first_tag" "$first_commit" "$first_date" "$prev"
+  return 0
+}
+
+# 选出与 [bad, good] 相关的发布线，并把每条线上的 tag 过滤成旧→新序列。
+#
+# 用法：select_release_lines <repo> <bad_sha> <good_sha> <all_versions:0|1> <outdir>
+# 输出：$outdir/line_N.tsv（tag<TAB>commit<TAB>date，旧→新）、$outdir/line_N.tip
+# 全局：DR_LINE_COUNT
+#
+# 选线规则：
+#   1. good 是某条线上的 tag commit → 该线；
+#   2. 否则该线末端（tip）是 good 的 first-parent 祖先 → 该线；
+#   3. 都没有命中时，退回“线上存在落在区间内的 tag”的发布线。
+DR_LINE_COUNT=0
+select_release_lines() {
+  local repo="$1" bad="$2" good="$3" all="$4" outdir="$5"
+  DR_LINE_COUNT=0
+  mkdir -p "$outdir"
+  rm -f "$outdir"/line_*.tsv "$outdir"/line_*.tip 2>/dev/null || true
+
+  local td
+  td=$(mktmpdir)
+  list_release_tags "$repo" "$td/tags"
+  if [ ! -s "$td/tags" ]; then
+    rm -rf "$td" 2>/dev/null || true
+    return 0
+  fi
+  release_line_tips "$repo" "$td/tags" "$td/tips"
+
+  if [ "$all" != "1" ]; then
+    git -C "$repo" for-each-ref --merged="$good" --format='%(refname:short)' refs/tags 2>/dev/null > "$td/merged_good" || : > "$td/merged_good"
+    git -C "$repo" for-each-ref --merged="$bad" --format='%(refname:short)' refs/tags 2>/dev/null > "$td/merged_bad" || : > "$td/merged_bad"
+    git -C "$repo" tag --points-at "$bad" 2>/dev/null > "$td/at_bad" || : > "$td/at_bad"
+  fi
+
+  # 第一遍：保存每条线的完整 tag 序列并判定是否选中
+  local idx=0 selected_file="$td/selected"
+  : > "$selected_file"
+  local tip_tag tip_commit
+  while IFS=$'\t' read -r tip_tag tip_commit; do
+    [ -n "$tip_commit" ] || continue
+    idx=$((idx+1))
+    release_line_tags "$repo" "$tip_commit" "$td/line_$idx.raw" "$td/tags"
+    [ -s "$td/line_$idx.raw" ] || continue
+    printf '%s\t%s\n' "$tip_tag" "$tip_commit" > "$td/line_$idx.tip"
+    local take=0
+    if [ "$all" = "1" ]; then
+      take=1
+    else
+      if awk -F'\t' -v g="$good" '$2 == g { found=1 } END { exit !found }' "$td/line_$idx.raw"; then
+        take=1
+      elif is_first_parent_ancestor "$repo" "$tip_commit" "$good"; then
+        take=1
+      fi
+    fi
+    [ "$take" = "1" ] && printf '%s\n' "$idx" >> "$selected_file"
+  done < "$td/tips"
+
+  # 没有任何一条线通过 good 选中（good 是区间内一个无 tag 的提交）：
+  # 退回按“区间内有 tag”选线。
+  if [ "$all" != "1" ] && [ ! -s "$selected_file" ]; then
+    local i=1
+    while [ "$i" -le "$idx" ]; do
+      if [ -s "$td/line_$i.raw" ]; then
+        if awk -F'\t' -v fg="$td/merged_good" -v fb="$td/merged_bad" -v fa="$td/at_bad" '
+          FILENAME == fg { good[$0]=1; next }
+          FILENAME == fb { bad[$0]=1; next }
+          FILENAME == fa { atbad[$0]=1; next }
+          {
+            if (($1 in good) && (!($1 in bad) || ($1 in atbad))) { found=1; exit }
+          }
+          END { exit !found }
+        ' "$td/merged_good" "$td/merged_bad" "$td/at_bad" "$td/line_$i.raw"; then
+          printf '%s\n' "$i" >> "$selected_file"
+        fi
+      fi
+      i=$((i+1))
+    done
+  fi
+
+  # 第二遍：过滤区间、反转为旧→新、按序列去重
+  local seen="$td/seen"; : > "$seen"
+  local n=0
+  while IFS= read -r idx; do
+    [ -n "$idx" ] || continue
+    [ -s "$td/line_$idx.raw" ] || continue
+    local filtered="$td/line_$idx.filtered"
+    if [ "$all" = "1" ]; then
+      cp "$td/line_$idx.raw" "$filtered"
+    else
+      awk -F'\t' -v OFS='\t' -v fg="$td/merged_good" -v fb="$td/merged_bad" -v fa="$td/at_bad" '
+        FILENAME == fg { good[$0]=1; next }
+        FILENAME == fb { bad[$0]=1; next }
+        FILENAME == fa { atbad[$0]=1; next }
+        {
+          tag=$1
+          if (!(tag in good)) next
+          if ((tag in bad) && !(tag in atbad)) next
+          print tag, $2, $3
+        }
+      ' "$td/merged_good" "$td/merged_bad" "$td/at_bad" "$td/line_$idx.raw" > "$filtered"
+    fi
+    [ -s "$filtered" ] || continue
+    # 新→旧 反转为 旧→新；同一 commit 上的多个 tag 保持 tag 名升序
+    awk -F'\t' -v OFS='\t' '
+      { if (!($2 in pos)) pos[$2]=++n; print pos[$2], $0 }
+    ' "$filtered" \
+    | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 \
+    | cut -f2- > "$td/line_$idx.asc"
+    [ -s "$td/line_$idx.asc" ] || continue
+    local key
+    key=$(cut -f1 "$td/line_$idx.asc" | awk '{ printf "%s%s", sep, $0; sep=" " } END { print "" }')
+    if grep -qxF -- "$key" "$seen" 2>/dev/null; then continue; fi
+    printf '%s\n' "$key" >> "$seen"
+    n=$((n+1))
+    cp "$td/line_$idx.asc" "$outdir/line_$n.tsv"
+    cp "$td/line_$idx.tip" "$outdir/line_$n.tip"
+  done < "$selected_file"
+
+  # shellcheck disable=SC2034  # 输出契约：调用方读取
+  DR_LINE_COUNT=$n
+  rm -rf "$td" 2>/dev/null || true
   return 0
 }
 
 # --- 版本归属主入口 -----------------------------------------------------------
 #
-# 输出全局变量（输出契约 —— 调用方 inspect.sh / collect.sh / verify.sh 读取）：
-#   FIRST_CONTAINING_TAG   —— 主发布线上首次包含该修复的 tag（无则空）
-#   FIRST_CONTAINING_DATE  —— 该 tag 的 creatordate（YYYY-MM-DD）
-#   ALSO_CONTAINING_TAGS   —— 其它发布线上也包含它的 tag（逗号分隔）
-#   PREVIOUS_TAG           —— 同一发布线上、修复之前的最近一个 tag
-#   RELEASE_LINES          —— 全部发布线的归属描述（多行）
-#   AMBIGUOUS_LINES        —— 存在多条发布线时的歧义标记（yes/no）
-#   BRANCHES_CONTAINING    —— 包含该修复的分支（逗号分隔）
+# 输出契约（调用方读取）：
+#   FIRST_CONTAINING_TAG  首次包含该修复的发布版本（仅发布线唯一时非空）
+#   FIRST_CONTAINING_DATE 该 tag 的 creatordate
+#   ALSO_CONTAINING_TAGS  其它发布线上首次包含修复的版本（逗号分隔）
+#   PREVIOUS_TAG          同一发布线上、修复之前的最近一个 tag
+#   RELEASE_LINES         所有包含该修复的发布线明细（多行）
+#   AMBIGUOUS_LINES       yes = 多条发布线给出不同结果，不能择一
+#   BRANCHES_CONTAINING   包含该修复的分支
+#   RELEASE_LINE_COUNT    包含该修复的发布线条数
 FIRST_CONTAINING_TAG=""
 FIRST_CONTAINING_DATE=""
 ALSO_CONTAINING_TAGS=""
@@ -216,7 +419,8 @@ PREVIOUS_TAG=""
 RELEASE_LINES=""
 AMBIGUOUS_LINES="no"
 BRANCHES_CONTAINING=""
-# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/collect.sh/verify.sh）跨文件读取
+RELEASE_LINE_COUNT=0
+# shellcheck disable=SC2034  # 输出契约：调用方跨文件读取
 version_attribution() {
   local repo="$1" sha="$2"
   FIRST_CONTAINING_TAG=""
@@ -226,203 +430,73 @@ version_attribution() {
   RELEASE_LINES=""
   AMBIGUOUS_LINES="no"
   BRANCHES_CONTAINING=""
+  RELEASE_LINE_COUNT=0
 
-  local tmp
-  tmp=$(dr_tmpdir)
-  local contains_file="$tmp/contains.txt"
-  : > "$contains_file"
+  local td
+  td=$(mktmpdir)
+  list_release_tags "$repo" "$td/tags"
+  [ -s "$td/tags" ] || { rm -rf "$td" 2>/dev/null || true; return 0; }
 
-  # 包含该修复的**全部** tag（不分发布线）
-  local tag
-  while read -r tag; do
-    [ -n "$tag" ] || continue
-    if tag_contains "$repo" "$tag" "$sha"; then
-      printf '%s\n' "$tag" >> "$contains_file"
-    fi
-  done < <(git -C "$repo" tag --contains "$sha" 2>/dev/null)
-
-  if [ ! -s "$contains_file" ]; then
+  git -C "$repo" for-each-ref --contains "$sha" --format='%(refname:short)' refs/tags 2>/dev/null > "$td/contained" || : > "$td/contained"
+  if [ ! -s "$td/contained" ]; then
+    rm -rf "$td" 2>/dev/null || true
     return 0
   fi
 
-  # 包含该修复的分支
   BRANCHES_CONTAINING=$(git -C "$repo" branch -a --contains "$sha" 2>/dev/null \
     | sed 's/^[* ] *//' | grep -v '^$' | tr '\n' ',' | sed 's/,$//' || true)
 
-  # --- 把 tag 分组到发布线 ---------------------------------------------------
-  # 判据：两个 tag 同线 ⟺ 互为祖先（同一条 first-parent 链）。
-  # 算法：以第一个未被归组的 tag 为基准，把与它同线的 tag 收进一组，重复。
-  # 每组存一个独立文件（group_1.txt、group_2.txt…）—— tag 名允许含空格与
-  # 换行之外的任意字符，用文件分隔比用空白符分隔安全。
-  local remaining="$tmp/remaining.txt"
-  cp "$contains_file" "$remaining"
-  local guard=0 ngroups=0
-  while [ -s "$remaining" ]; do
-    guard=$((guard+1))
-    [ "$guard" -gt 100 ] && break     # 防御：异常仓库不陷入无限循环
-    local base=""
-    base=$(head -1 "$remaining")
-    [ -n "$base" ] || break
-    ngroups=$((ngroups+1))
-    local group_file="$tmp/group_$ngroups.txt"
-    local rest_file="$tmp/rest_$ngroups.txt"
-    : > "$group_file"; : > "$rest_file"
-    local t
-    while read -r t; do
-      [ -n "$t" ] || continue
-      if [ "$t" = "$base" ] || same_release_line "$repo" "$base" "$t"; then
-        printf '%s\n' "$t" >> "$group_file"
-      else
-        printf '%s\n' "$t" >> "$rest_file"
-      fi
-    done < "$remaining"
-    cp "$rest_file" "$remaining"
-  done
-
-  # --- 每条发布线独立给出归属 ------------------------------------------------
-  local nlines=0
-  local seq_file="$tmp/seq.txt"
-  local filt_file="$tmp/filt.txt"
-  local gi=1
-  while [ "$gi" -le "$ngroups" ]; do
-    local line_file="$tmp/group_$gi.txt"
-    gi=$((gi+1))
-    [ -s "$line_file" ] || continue
-    nlines=$((nlines+1))
-
-    # 线内按 first-parent 拓扑排序（新→旧）：
-    # 取组内最新的 tag 作为 tip（拓扑上最靠后的那个），
-    # 然后沿它的 first-parent 链拿到整条发布线的 tag 序列。
-    # "最新"= 不被组内其它 tag 包含的那个。
-    local tip="" newest="" t2 tc
-    while read -r t2; do
-      [ -n "$t2" ] || continue
-      tc=$(tag_commit "$repo" "$t2") || continue
-      local is_newest=1 other
-      while read -r other; do
-        [ -n "$other" ] || continue
-        [ "$other" = "$t2" ] && continue
-        local oc
-        oc=$(tag_commit "$repo" "$other") || continue
-        # other 是 t2 的后代 → other 更新，t2 不是最新的
-        if git -C "$repo" merge-base --is-ancestor "$tc" "$oc" 2>/dev/null; then
-          is_newest=0; break
-        fi
-      done < "$line_file"
-      if [ "$is_newest" = "1" ]; then newest="$t2"; break; fi
-    done < "$line_file"
-    tip=$(tag_commit "$repo" "$newest")
-
-    release_line_tags "$repo" "$tip" "$seq_file"
-
-    # seq 是整条 first-parent 链上的 tag（新→旧），可能含不属于本发布线的 tag。
-    # 过滤出与本组同线的 tag，保持拓扑顺序。
-    : > "$filt_file"
-    local t3
-    while read -r t3; do
-      [ -n "$t3" ] || continue
-      if same_release_line "$repo" "$t3" "$newest" 2>/dev/null; then
-        printf '%s\n' "$t3" >> "$filt_file"
-      fi
-    done < "$seq_file"
-    if [ ! -s "$filt_file" ]; then
-      # 退化：用组内 tag（组内必然两两同线）
-      cp "$line_file" "$filt_file"
-    fi
-
-    # 线内：按拓扑序（新→旧）找出**最后一个**包含 fix 的 tag。
-    #
-    # 关键：序列是"新→旧"，所以越靠后 = 越早。**最后**一个包含 fix 的 tag
-    # 才是"首次包含该修复的发布版本"（最早的含修复版本）。
-    # 取第一个会得到"最新的含修复版本" —— 那是错的（修复在中间版本时会取到末尾版本）。
-    #
-    # "上一个仍含缺陷的版本" = 在**首次含修复版本**之前的那个 tag。
-    # 由于序列是"新→旧"，"之前"= 更靠后（序列里 index 更大的那个）。
-    # 用两遍扫描实现：
-    #   第一遍：定位 first（含 fix 的最后一个 tag）的位置；
-    #   第二遍：从 first 往后找第一个**不含** fix 的 tag = 上一个含缺陷版本。
-    local first="" first_idx=-1 idx=0
-    while read -r t3; do
-      [ -n "$t3" ] || continue
-      tc=$(tag_commit "$repo" "$t3") || continue
-      if git -C "$repo" merge-base --is-ancestor "$sha" "$tc" 2>/dev/null; then
-        first="$t3"; first_idx=$idx
-      fi
-      idx=$((idx+1))
-    done < "$filt_file"
-
-    local prev=""
-    if [ "$first_idx" -ge 0 ]; then
-      idx=0
-      while read -r t3; do
-        [ -n "$t3" ] || continue
-        if [ "$idx" -gt "$first_idx" ]; then
-          tc=$(tag_commit "$repo" "$t3") || { idx=$((idx+1)); continue; }
-          if ! git -C "$repo" merge-base --is-ancestor "$sha" "$tc" 2>/dev/null; then
-            prev="$t3"
-            break
-          fi
-        fi
-        idx=$((idx+1))
-      done < "$filt_file"
-    fi
-
-    local date=""
-    [ -n "$first" ] && date=$(tag_date "$repo" "$first")
-
-    RELEASE_LINES="${RELEASE_LINES}发布线 $nlines: 修复版本=${first:-(尚未进入任何发布标签)}  上一个含缺陷版本=${prev:-(无)}
+  release_line_tips "$repo" "$td/tags" "$td/tips"
+  local n=0 distinct=0
+  local uniq_first="" uniq_date="" uniq_prev=""
+  local tip_tag tip_commit
+  while IFS=$'\t' read -r tip_tag tip_commit; do
+    [ -n "$tip_commit" ] || continue
+    release_line_tags "$repo" "$tip_commit" "$td/line" "$td/tags"
+    [ -s "$td/line" ] || continue
+    local res first commit date prev
+    res=$(find_first_fixed_release "$td/line" "$td/contained") || continue
+    IFS=$'\t' read -r first commit date prev <<< "$res"
+    n=$((n+1))
+    RELEASE_LINES="${RELEASE_LINES}发布线 ${n}（tip ${tip_tag}）: 修复版本=${first}  上一个含缺陷版本=${prev:-(无)}
 "
+    if [ -z "$uniq_first" ]; then
+      uniq_first="$first"; uniq_date="$date"; uniq_prev="$prev"; distinct=1
+    elif [ "$first" != "$uniq_first" ] || [ "$prev" != "$uniq_prev" ]; then
+      distinct=$((distinct+1))
+      ALSO_CONTAINING_TAGS="${ALSO_CONTAINING_TAGS:+$ALSO_CONTAINING_TAGS, }$first"
+    fi
+  done < "$td/tips"
 
-    if [ "$nlines" = "1" ]; then
-      FIRST_CONTAINING_TAG="$first"
-      FIRST_CONTAINING_DATE="$date"
-      PREVIOUS_TAG="$prev"
+  RELEASE_LINE_COUNT=$n
+  if [ "$n" -eq 1 ]; then
+    FIRST_CONTAINING_TAG="$uniq_first"
+    FIRST_CONTAINING_DATE="$uniq_date"
+    PREVIOUS_TAG="$uniq_prev"
+  elif [ "$n" -gt 1 ]; then
+    if [ "$distinct" -eq 1 ]; then
+      # 多条线共享同一历史边界（例如修复早于分支点），结论一致
+      FIRST_CONTAINING_TAG="$uniq_first"
+      FIRST_CONTAINING_DATE="$uniq_date"
+      PREVIOUS_TAG="$uniq_prev"
     else
       AMBIGUOUS_LINES="yes"
-      # 多条发布线：优先取位于默认分支（main/master）的那条作为主发布线；
-      # 其余的进 ALSO_CONTAINING_TAGS —— 但绝不把不同发布线的版本混用。
-      local is_default=0
-      case "$BRANCHES_CONTAINING" in
-        *main*|*master*) is_default=1 ;;
-      esac
-      if [ "$is_default" = "1" ] && [ -z "$FIRST_CONTAINING_TAG" ]; then
-        FIRST_CONTAINING_TAG="$first"
-        FIRST_CONTAINING_DATE="$date"
-        PREVIOUS_TAG="$prev"
-      elif [ -n "$first" ]; then
-        ALSO_CONTAINING_TAGS="${ALSO_CONTAINING_TAGS:+$ALSO_CONTAINING_TAGS, }$first"
-      fi
-    fi
-  done
-
-  # 若主发布线仍为空（例如修复只在维护分支），退回取第一条线的结果，
-  # 但 AMBIGUOUS_LINES 已标记为 yes —— 调用方据此提示"存在多条发布线"。
-  if [ -z "$FIRST_CONTAINING_TAG" ] && [ -n "$RELEASE_LINES" ]; then
-    local fl
-    fl=$(printf '%s' "$RELEASE_LINES" | head -1 | sed 's/.*修复版本=\([^ ]*\).*/\1/')
-    if [ -n "$fl" ] && [ "$fl" != "(尚未进入任何发布标签)" ]; then
-      FIRST_CONTAINING_TAG="$fl"
-      FIRST_CONTAINING_DATE=$(tag_date "$repo" "$fl")
-      local pl
-      pl=$(printf '%s' "$RELEASE_LINES" | head -1 | sed 's/.*上一个含缺陷版本=\([^ ]*\).*/\1/')
-      [ "$pl" != "(无)" ] && PREVIOUS_TAG="$pl"
+      # 不回填 FIRST_CONTAINING_TAG：调用方按 RELEASE_LINES 分别展示
     fi
   fi
+  rm -rf "$td" 2>/dev/null || true
   return 0
 }
 
-# 兼容旧调用点：只算"首次包含的 tag"（内部走新的分支感知实现）
-# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/collect.sh/verify.sh）跨文件读取
+# 兼容旧调用点
+# shellcheck disable=SC2034  # 输出契约：调用方跨文件读取
 first_containing_tag() {
-  local repo="$1" sha="$2"
-  version_attribution "$repo" "$sha"
+  version_attribution "$1" "$2"
 }
 
-# 兼容旧调用点：算"上一个仍含缺陷的版本"（与首次包含同一条发布线）
-# shellcheck disable=SC2034  # 输出契约：调用方（inspect.sh/verify.sh）跨文件读取
+# shellcheck disable=SC2034  # 输出契约：调用方跨文件读取
 previous_tag() {
-  local repo="$1" sha="$2"
-  version_attribution "$repo" "$sha"
+  version_attribution "$1" "$2"
 }
 
 subject_of() { git -C "$1" log -1 --format=%s "$2" 2>/dev/null; }
@@ -467,44 +541,35 @@ mktmpdir() {
 # ---------------------------------------------------------------------------
 # 带截止时间执行判据命令
 #
-# 问题：--run-cmd 执行的是**用户提供的命令**。它可能永远不返回 ——
-#   · 判据在等一个永远不会到来的输入（等网络、等 stdin、跑不完的测试）
-#   · 判据启动了守护进程 / 后台服务
-#   · 判据进了交互式等待（等用户按回车）
-# 没有超时的话，bisect 会一直挂在那个提交上，整个取证流程看起来"卡死"。
+# 使用 bash 进程组（set -m + kill -- -PGID）而不是 coreutils timeout：
+# macOS 默认没有 timeout，Windows Git Bash 也不保证提供。后台子 shell 把
+# 判据真实退出码写入文件，避免依赖 wait 的返回码。
 #
-# 为什么不用 `timeout` 命令：
-#   GNU coreutils 的 timeout 在 Linux 上有，macOS **没有**（要 brew 装 coreutils
-#   才有 gtimeout），Windows Git Bash 的 coreutils 版本也不保证带。
-#   依赖它就等于"部分平台能防卡死、部分平台不能" —— 不能接受。
-#   所以这里用 bash 自带的能力实现，行为在所有平台一致。
-#
-# 核心手法：**进程组**。
-#   判据命令经常自己再 fork 子进程（make → cc → ld）。只 kill 顶层进程，
-#   孙进程会变成孤儿继续跑 —— 甚至继续持有终端/文件锁，让"杀掉了"变成假象。
-#   `set -m` 让后台作业成为**独立进程组的组长**，于是
-#   `kill -- -PGID` 能一次性干掉整棵进程树。
-#
-# 退出码语义（关键）：**超时不是"判据失败"，而是"无法判断"**。
-#   判据约定的三态是 0=BAD / 1=GOOD / 125=UNKNOWN。
-#   超时 → 125（UNKNOWN），与"编译器没装""依赖缺失"同一类 ——
-#   都意味着"我没能在合理时间内得到结论"，**绝不能**当成 GOOD。
-#   这与整个项目的取向一致：归因错误比归因失败更糟。
+# 退出码约定：0=BAD、1=GOOD、其它=UNKNOWN；超时返回 124 并标记为 timeout，
+# 由调用方映射为 UNKNOWN。
 # ---------------------------------------------------------------------------
 
 # 默认截止时间（秒）。优先级：显式参数 > 环境变量 DR_CRITERION_TIMEOUT > 默认值。
 DR_CRITERION_TIMEOUT_DEFAULT=300
 
-# 解析截止时间。非法/非正数 → 退回默认值
-# （不能让用户写错一个值就把防卡死保护悄悄关掉了）。
-# 用法：criterion_timeout [值]
+# 解析截止时间：显式参数优先，其次环境变量 DR_CRITERION_TIMEOUT，最后默认值。
+# 非法值返回 2 并报错，不静默回退。
 criterion_timeout() {
-  local t="${1:-}"
-  if [ -z "$t" ]; then t="${DR_CRITERION_TIMEOUT:-}"; fi
-  case "$t" in
-    ''|*[!0-9]*) t="$DR_CRITERION_TIMEOUT_DEFAULT" ;;
-  esac
-  [ "$t" -gt 0 ] 2>/dev/null || t="$DR_CRITERION_TIMEOUT_DEFAULT"
+  local t="${1:-}" src="--timeout"
+  if [ -z "$t" ]; then
+    t="${DR_CRITERION_TIMEOUT:-}"
+    src="环境变量 DR_CRITERION_TIMEOUT"
+  fi
+  if [ -n "$t" ]; then
+    case "$t" in
+      ''|*[!0-9]*) printf 'ERROR: %s 必须是正整数秒数: %s\n' "$src" "$t" >&2; return 2 ;;
+    esac
+    if [ "$t" -le 0 ] 2>/dev/null; then
+      printf 'ERROR: %s 必须大于 0: %s\n' "$src" "$t" >&2; return 2
+    fi
+  else
+    t="$DR_CRITERION_TIMEOUT_DEFAULT"
+  fi
   printf '%s\n' "$t"
 }
 
@@ -514,8 +579,13 @@ kill_process_group() {
   local pgid="$1" sig="${2:-TERM}"
   [ -n "$pgid" ] || return 0
   # `kill -- -PGID` 需要 "--" 挡住以 "-" 开头的参数被当成选项。
-  kill -"$sig" -- "-$pgid" 2>/dev/null || kill -"$sig" -"$pgid" 2>/dev/null || true
-  # 进程组 kill 失败时的保险：直接杀组长。
+  if kill -"$sig" -- "-$pgid" 2>/dev/null; then
+    return 0
+  fi
+  if kill -"$sig" -"$pgid" 2>/dev/null; then
+    return 0
+  fi
+  # 组 kill 失败的平台（例如不支持负数 PGID 的受限 Git Bash）退化到杀组长
   kill -"$sig" "$pgid" 2>/dev/null || true
   return 0
 }
@@ -535,19 +605,26 @@ dr_sleep_tick() {
   fi
 }
 
-# 在目录 $1 里执行命令 $2，带截止时间 $3（秒）。
-#
-# stdout：命令的输出（原样）。
-# 返回码：命令的真实退出码；超时返回 124（与 coreutils timeout 一致，便于识别）。
-# 全局：DR_EXEC_STATUS = ok | timeout
-#
-# 注意：这里**不**把状态行混进 stdout —— 调用方要分别处理"命令输出"与
-#       "执行状态"，否则状态行会污染判据的输出内容。
+# 当前正在运行的判据进程组（由 dr_exec_with_timeout 维护）；用于信号清理。
+DR_ACTIVE_PGID=""
+dr_kill_active() {
+  if [ -n "${DR_ACTIVE_PGID:-}" ]; then
+    kill_process_group "$DR_ACTIVE_PGID" TERM
+    kill_process_group "$DR_ACTIVE_PGID" KILL
+    DR_ACTIVE_PGID=""
+  fi
+  return 0
+}
+
+# 在目录 $1 执行命令 $2，截止时间 $3 秒。
+# stdout 原样输出命令内容；返回命令真实退出码，超时返回 124。
+# 全局：DR_EXEC_STATUS=ok|timeout，DR_ACTIVE_PGID=当前进程组。
+# 调用方在 set -e 下应使用 dr_run_criterion（固定返回 0）。
 DR_EXEC_STATUS=""
 dr_exec_with_timeout() {
   local dir="$1" cmd="$2" limit="$3"
   local tmpd out_file rc_file pid rc=0
-  DR_EXEC_STATUS="error"
+  DR_EXEC_STATUS=""
 
   tmpd=$(mktmpdir)
   out_file="$tmpd/out"; rc_file="$tmpd/rc"
@@ -560,30 +637,22 @@ dr_exec_with_timeout() {
   set -m
   (
     cd "$dir" 2>/dev/null || { printf '126' > "$rc_file"; exit 126; }
-    # 判据在**子 shell** 里跑，退出码写进 rc_file。
-    # 用 `bash -c` 而不是 `exec` —— exec 会替换掉当前 shell，
-    # 后面的写 rc_file 就没了。
+    # 子 shell 执行判据，并把真实退出码写入 rc_file
     bash -c "$cmd"
     __dr_rc=$?
     printf '%s' "$__dr_rc" > "$rc_file"
     exit "$__dr_rc"
   ) >"$out_file" 2>&1 </dev/null &
   pid=$!
+  DR_ACTIVE_PGID="$pid"
   [ "$had_m" = "1" ] || set +m
 
-  # 轮询等待。为什么不用 `wait`：命令超时时我们要**主动杀掉**它，
-  # `wait` 会一直阻塞。为什么不用 `timeout` 命令：macOS 没有（见上方说明）。
-  #
-  # 计时用 `SECONDS`（bash 内建整数秒计数器，bash 3.2 就有），
-  # 但不能直接改它 —— 那会影响调用方的 shell 状态。
-  # 所以这里自己数轮次：每轮 dr_sleep_tick 约 0.2 秒（小数 sleep 不可用时是 1 秒）。
+  # 轮询等待；超时后先 TERM 进程组，等待约 1 秒再 KILL
   local ticks=0 tick_limit=$((limit * 5))
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$ticks" -ge "$tick_limit" ]; then
       kill_process_group "$pid" TERM
-      # 给一点时间优雅退出；不响应 TERM 的再上 KILL。
-      # 最多 5 轮（≈1 秒）—— 判据命令是构建/测试，TERM 后通常能很快收尾；
-      # 真的要清理资源也用不了 1 秒。
+      # 最多等待 5 tick（约 1 秒）后发送 KILL
       local grace=0
       while [ "$grace" -lt 5 ] && kill -0 "$pid" 2>/dev/null; do
         dr_sleep_tick; grace=$((grace+1))
@@ -595,6 +664,7 @@ dr_exec_with_timeout() {
       kill -KILL "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
       DR_EXEC_STATUS="timeout"
+      DR_ACTIVE_PGID=""
       cat "$out_file"
       rm -rf "$tmpd" 2>/dev/null || true
       return 124
@@ -603,9 +673,7 @@ dr_exec_with_timeout() {
     ticks=$((ticks+1))
   done
 
-  # 进程已结束 → 取真实退出码。
-  # 退出码由子进程自己写进 rc_file（比 `wait` 更可靠：
-  # bash 回收后台作业后 wait 的行为在极端情况下不保证）。
+  # 从 rc_file 取真实退出码；没有写入按 125 处理
   if [ -s "$rc_file" ]; then
     rc=$(tr -dc '0-9' < "$rc_file")
     [ -n "$rc" ] || rc=125
@@ -613,25 +681,24 @@ dr_exec_with_timeout() {
     rc=125
   fi
   wait "$pid" 2>/dev/null || true
+  DR_ACTIVE_PGID=""
   DR_EXEC_STATUS="ok"
   cat "$out_file"
   rm -rf "$tmpd" 2>/dev/null || true
   return "$rc"
 }
 
-# ---------------------------------------------------------------------------
-# 判据三态判定
-#
-# 退出码 → 状态（0=BAD 缺陷仍在 / 1=GOOD 缺陷已消失 / 其它=UNKNOWN 无法判断）。
-# 超时**归入 UNKNOWN** —— 它表示"我没能在合理时间内得到结论"，
-# 绝不等于"缺陷已消失"。
-# ---------------------------------------------------------------------------
+# 判据三态判定：0=BAD，1=GOOD，其它=UNKNOWN（含超时）
 DR_CRIT_STATUS=""
+# shellcheck disable=SC2034  # 输出契约：调用方读取
 DR_CRIT_RAW_RC=""
+# shellcheck disable=SC2034  # 输出契约：调用方读取
 DR_CRIT_TIMED_OUT="no"
 
 dr_criterion_status() {  # $1 = 原始退出码；$2 = timed_out(yes/no)
+  # shellcheck disable=SC2034  # 输出契约：调用方读取
   DR_CRIT_RAW_RC="$1"
+  # shellcheck disable=SC2034  # 输出契约：调用方读取
   DR_CRIT_TIMED_OUT="${2:-no}"
   case "$1" in
     0)   DR_CRIT_STATUS="BAD" ;;
@@ -641,8 +708,7 @@ dr_criterion_status() {  # $1 = 原始退出码；$2 = timed_out(yes/no)
   return 0
 }
 
-# 状态 → git bisect 语义下的退出码（0=good/缺陷仍在，1=bad/缺陷已消失，125=跳过）。
-# 与判据三态恰好同向 —— 见 verify.sh 里的说明。
+# 三态到 git bisect 退出码的映射
 dr_criterion_exit_code() {
   case "$DR_CRIT_STATUS" in
     BAD)  printf '0\n' ;;
@@ -651,12 +717,8 @@ dr_criterion_exit_code() {
   esac
 }
 
-# 在 $1 目录执行判据命令 $2（截止时间 $3 秒），并按三态判定。
-#
-# 结果通过全局 DR_CRIT_STATUS / DR_CRIT_RAW_RC / DR_CRIT_TIMED_OUT 传出。
-# 返回码：始终为 0 —— **不要**拿它的返回值当判据退出码用
-# （判据退出码在 DR_CRIT_RAW_RC 里）。这里固定返回 0 是为了
-# 在 `set -e` 下不会误杀调用方。
+# 执行判据并设置 DR_CRIT_STATUS / DR_CRIT_RAW_RC / DR_CRIT_TIMED_OUT。
+# 始终返回 0，便于在 set -e 下调用。
 dr_run_criterion() {
   local dir="$1" cmd="$2" limit="$3" rc=0
   dr_exec_with_timeout "$dir" "$cmd" "$limit" || rc=$?

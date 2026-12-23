@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.1-blue?style=flat-square" alt="Version 0.1.1" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/git-2.20%2B-F05032?style=flat-square&logo=git&logoColor=white" alt="Git 2.20+" />
   <img src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.8+" />
@@ -179,7 +179,7 @@ git clone https://github.com/yanyan2015/defect-resolution.git ~/.claude/skills/d
 claude plugin install yanyan2015/defect-resolution
 ```
 
-Requires `git` 2.20+ and `bash` 4+; `python` 3.8+ is optional (symbol extraction).
+Requires `git` 2.20+ and `bash` 3.2+; `python` 3.8+ is optional (symbol extraction).
 
 </details>
 
@@ -254,7 +254,7 @@ Error:
 Offending code: src/session.py lines 80-95
 ```
 
-Private repositories default to **zero network access** — no code, error text, or commit message ever leaves your machine.
+Private repositories are analysed locally and the scripts do not initiate network access; code, error text, and commit messages are not sent to external services. Use `acquire.sh --offline` to disable Git network protocols and fetch explicitly (it is not OS-level isolation).
 
 ---
 
@@ -325,15 +325,30 @@ Design choices worth knowing:
 
 **Version first, then commit.** The question is "which release fixed it", and the release sequence is **discrete and individually checkable** — a natural coarse filter. Find the first release where the bug disappears on the version axis, then do commit-level forensics inside that much narrower window. That window often shrinks from hundreds of commits to a handful.
 
-**Version attribution follows topology, not timestamps.** A fix may be contained in
-both `main` and an `X.Y-stable` release line (a backport), and backport tags are
-often created *later*. Sorting by timestamp mixes the two lines together, so
-"the previous version" can end up being a tag from the *other* branch — which
-tells a stable-branch user to upgrade to `v2.0.0`, a release that never existed
-on their line. The tool groups tags into release lines by **first-parent
-topology**, orders each line by ancestry, and when several lines are involved it
-reports each one separately and flags the ambiguity — it never compares version
-numbers across lines.
+**Version attribution follows topology, not timestamps.** Annotated tags are
+peeled to commits first. Release lines are defined by **first-parent chains**;
+ordinary `merge-base --is-ancestor` would incorrectly merge a maintenance branch
+into main once it is merged back. Ordering within a line comes from commit
+topology, so reversed tagger dates and late backport tags do not change the
+result. When a fix enters several release lines, each line gets its own first
+fixing release and the result is flagged as ambiguous — version numbers are
+never compared across lines.
+
+**Version judgement separates verified state from "cannot tell".** Each release
+is `VERIFIED_BAD`, `VERIFIED_GOOD`, or `UNKNOWN`. `FIX_VERSION` is emitted only
+when every release before the first `VERIFIED_GOOD` is `VERIFIED_BAD` and no
+`VERIFIED_BAD` follows it. Gaps (`BAD → UNKNOWN → GOOD`), regressions
+(`GOOD → BAD`), missing baselines, and multiple release lines are reported via
+`ATTRIBUTION_STATUS` (`UNKNOWN_GAP`, `REGRESSION`, `NO_VERIFIED_BAD`,
+`NO_VERIFIED_GOOD`, `MULTIPLE_RELEASE_LINES`) together with
+`EARLIEST_VERIFIED_GOOD`, `LAST_VERIFIED_BAD`, `UNKNOWN_GAP`, and
+`FIX_VERSION_RANGE`.
+
+**Execution depth is tiered.** Quick mode explains a known fix commit; standard
+mode runs version judgement, candidate collection, and static verification; deep
+forensics covers multiple candidates or release lines, merges and backports,
+cross-file fixes, and formal analysis reports. All modes share the same scripts
+and algorithms.
 
 **Line drift is handled.** The line numbers in an error belong to the **bad version**; the fixed version shifts them as lines are inserted or removed. So blame attribution uses **content anchoring** rather than line-number filtering: each line of the error region is located by its content in the fixed version, producing an anchored interval, and attribution is then taken over that interval. This covers both "rewrote the offending line" and "inserted a guard before it".
 
@@ -378,12 +393,22 @@ environment failure is worse than no conclusion at all.
 
 ## Output
 
-A fixed four-part template: **Conclusion → Evidence chain → Resolution mechanism → Open questions**.
+By default, a fixed four-part template: **Conclusion → Evidence chain → Resolution mechanism → Open questions**; for handoff-ready deliverables you can switch to a full analysis report (see the end of this section).
 
 - **Conclusion** — commit, release/branch, confidence (High/Medium/Low) with the reason
 - **Evidence chain** — version anchors → how it was located (blame / pickaxe / -L hits) → semantic screen → cross-validation → corroboration
 - **Resolution mechanism** — trigger condition → what changed → how that breaks the trigger → counterfactual check ("if only this line were reverted, would the error necessarily return?")
 - **Open questions** — when candidates can't be separated: every candidate, its confidence, and one concrete suggestion for telling them apart
+
+**For a full analysis report**, ask for the deep mode (say "analysis report / full report", or tick "also produce the full analysis report" in the stage 3 confirmation gate). It is written for readers who did not run the forensics (customers, developers, support engineers) — suitable as a deliverable report — and follows a five-section structure:
+
+1. **Problem description** — field observations and trigger conditions, environment, key evidence (raw logs / quantitative data), initial checks and ruled-out items
+2. **Analysis** — layered: on-site log analysis → code walk-through → verification (verification run by this skill kept separate from field debugging evidence) → fix comparison (newer release / upstream patch)
+3. **Findings** — one-sentence root cause per sub-problem (condition → behaviour → consequence)
+4. **Solutions** — per-problem fix, impact scope, concrete steps, confidence and downgrade reasons
+5. **Follow-up and recommendations** — preventive advice, other risks observed, open questions and how to verify them
+
+The structure is distilled from two anonymised analysis report samples; every claim still comes from the evidence pipeline, with "verification run by this skill" explicitly separated from "field debugging evidence provided by the user", and confidence plus unverified items still stated. The report scaffold is generated by `scripts/report.sh --report` — the anchor card, version attribution and `VERIFY|` lines are pre-filled by the script so the model only writes the narrative and cannot inflate confidence while paraphrasing.
 
 **Confidence is gated, not vibes**:
 
@@ -403,21 +428,21 @@ The skill ships eight forensic scripts, each usable standalone.
 
 | Script | Purpose | Key options |
 |---|---|---|
-| `acquire.sh` | Stage 0: obtain a repository | `--checkout` `--full` `--offline` (forces zero network) |
+| `acquire.sh` | Stage 0: obtain a repository | `--dest` `--checkout` `--full` `--offline` (disables Git network protocols and fetch; not OS-level isolation) |
 | `anchor.sh` | Stage 1: version anchors | `--path` `--limit`; pass `-` as the good version for fallback mode |
-| `version_bisect.sh` | Stage 1.5: **version-axis** determination | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--tag-list` |
+| `version_bisect.sh` | Stage 1.5: **version-axis** determination | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
 | `extract_symbols.py` | Stage 2: symbol/keyword extraction | `--kind syms\|greps\|paths` |
-| `collect.sh` | Stage 2: six-channel evidence collection | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` |
+| `collect.sh` | Stage 2: six-channel evidence collection | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` `--no-G` `--min-weight` |
 | `inspect.sh` | Stage 3: candidate triage card + version attribution | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` |
-| `report.sh` | When the latest code is still broken: upstream issue draft / fix suggestions | invoked automatically by `version_bisect.sh`; rarely run directly |
+| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` `--no-run` |
+| `report.sh` | When the latest code is still broken: upstream issue draft / fix suggestions; `--report` generates the full analysis report scaffold (anchor card / version attribution / VERIFY lines pre-filled) | the draft is invoked automatically by `version_bisect.sh`; `--report` is called before writing the report in stage 6 |
 
 **Criterion exit-code contract** (identical in `version_bisect.sh` and `verify.sh`):
 
 | Exit code | Verdict | Meaning |
 |:---:|---|---|
-| `0` | BAD | the defect is still present |
-| `1` | GOOD | the defect is gone |
+| `0` | VERIFIED_BAD | the defect is still present |
+| `1` | VERIFIED_GOOD | the defect is gone |
 | `125` | UNKNOWN | this version cannot be judged (explicit skip) |
 | anything else | UNKNOWN | unexpected exit code — **never** treated as GOOD |
 

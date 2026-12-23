@@ -38,7 +38,7 @@ if [ "$OFFLINE" = "1" ]; then
   export GIT_ASKPASS=true
   export GIT_ALLOW_PROTOCOL=none
   export http_proxy='' https_proxy='' HTTP_PROXY='' HTTPS_PROXY=''
-  note "--offline：已禁用一切网络访问（私有/敏感仓库模式）"
+  note "--offline：已关闭 git 网络协议与代理并跳过 fetch（私有/敏感仓库模式；这不是操作系统级网络隔离）"
 fi
 
 if [ -d "$SRC" ]; then
@@ -67,8 +67,13 @@ EOS
   printf 'NETWORK=not-used\n'
 else
   case "$SRC" in
-    *://*|git@*|*/*.git|*github.com/*|*gitlab.com/*|*gitee.com/*) : ;;
-    *) die "'$SRC' 既不是本地目录，也不像仓库 URL" ;;
+    -*) die "仓库 URL 不能以 '-' 开头: $SRC" ;;
+    https://*|http://*|ssh://*|git://*|git+https://*|git+ssh://*|file://*) : ;;
+    git@*:*) : ;;
+    *) die "'$SRC' 既不是本地目录，也不是受支持的仓库 URL（支持 https/http/ssh/git/file 与 git@host:path）" ;;
+  esac
+  case "$REF" in
+    -*) die "ref 不能以 '-' 开头: $REF" ;;
   esac
   [ -n "$DEST" ] || DEST=$(mktmpdir)/repo
   mkdir -p "$(dirname "$DEST")"
@@ -76,11 +81,11 @@ else
   if [ "$FULL" = "1" ] || [ "$OFFLINE" = "1" ]; then
     [ "$OFFLINE" = "1" ] && warn "--offline：使用完整 clone（blobless 首次取 blob 需要联网）"
     [ "$FULL" = "1" ] && [ "$OFFLINE" = "0" ] && warn "--full：拉取全部 blob（慢但离线可用）"
-    run git clone --no-checkout "$SRC" "$DEST"
+    run git clone --no-checkout -- "$SRC" "$DEST"
   else
     note "blobless clone（完整历史，按需取 blob）: $SRC → $DEST"
-    run git clone --filter=blob:none --no-checkout "$SRC" "$DEST" \
-      || { warn "--filter=blob:none 不被支持，退回完整 clone"; run git clone --no-checkout "$SRC" "$DEST"; }
+    run git clone --filter=blob:none --no-checkout -- "$SRC" "$DEST" \
+      || { warn "--filter=blob:none 不被支持，退回完整 clone"; run git clone --no-checkout -- "$SRC" "$DEST"; }
   fi
   REPO=$(cd "$DEST" && pwd)
   printf 'REPO=%s\n' "$REPO"

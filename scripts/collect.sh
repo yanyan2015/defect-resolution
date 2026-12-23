@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# collect.sh —— 阶段 2：三条互补追溯（-L / 两版 blame / pickaxe）+ 去重 + 证据表。
+# collect.sh —— 阶段 2：六路候选发现（-L / blame / pickaxe / message 等）+ 去重评分。
 #
 # 用法：
 #   collect.sh <repo> <A> <B> [选项]
@@ -208,7 +208,7 @@ pickaxe() {
   return 0
 }
 
-echo "### 通道 1/5：-L 行范围变更历史"
+echo "### 通道 1/6：-L 行范围变更历史"
 if [ -n "$RANGE" ] && [ "${#PATHS[@]}" -gt 0 ]; then
   s=${RANGE%%,*}; e=${RANGE##*,}
   for p in "${PATHS[@]}"; do
@@ -228,7 +228,7 @@ else
   note "（未给 --range/--func，跳过 -L 通道；建议补上以获得行级变更历史）"
 fi
 
-echo "### 通道 2/5：两版 blame 对比"
+echo "### 通道 2/6：两版 blame 对比"
 for p in "${PATHS[@]}"; do
   AF="$TMP/blameA.txt"; BF="$TMP/blameB.txt"
   blame_full "$REPO" "$A" "$p" > "$AF" || true
@@ -438,7 +438,11 @@ else
     FIXTAG=""
     if [ "$ROW" -le "$TOPN" ]; then
       version_attribution "$REPO" "$sha"
-      FIXTAG="${FIRST_CONTAINING_TAG:-未发布}"
+      if [ "$AMBIGUOUS_LINES" = "yes" ]; then
+        FIXTAG="多条发布线"
+      else
+        FIXTAG="${FIRST_CONTAINING_TAG:-未发布}"
+      fi
     fi
     printf '%-8s %-6s %-10s %-11s %-14s %s\n' "$w" "$n" "$(short_sha "$REPO" "$sha")" \
       "$(date_of "$REPO" "$sha")" "${FIXTAG:-}" "$(subject_of "$REPO" "$sha")"
@@ -458,8 +462,11 @@ else
       br=$(git -C "$REPO" branch -a --contains "$sha" 2>/dev/null | sed 's/^[* ] *//' | tr '\n' ',' | sed 's/,$//' || true)
       version_attribution "$REPO" "$sha"
       [ -n "$FIRST_CONTAINING_TAG" ] && br="$br|fix:${FIRST_CONTAINING_TAG}"
-      # 多发布线时把每条线的版本都带上，避免下游把不同分支的版本混用
-      [ "$AMBIGUOUS_LINES" = "yes" ] && br="$br|lines:${nlines:-multi}"
+      # 多发布线时标出条数并显式标记歧义，避免下游把不同分支的版本混用
+      if [ "${RELEASE_LINE_COUNT:-0}" -gt 1 ]; then
+        br="$br|lines:${RELEASE_LINE_COUNT}"
+      fi
+      [ "$AMBIGUOUS_LINES" = "yes" ] && br="$br|ambiguous:yes"
     fi
     printf 'CAND|%s|%s|%s|%s|%s|%s|%s\n' "$(short_sha "$REPO" "$sha")" "$sha" "$w" "$n" \
       "$(date_of "$REPO" "$sha")" "$(subject_of "$REPO" "$sha")" "${br:-}"

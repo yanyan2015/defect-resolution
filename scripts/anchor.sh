@@ -107,31 +107,39 @@ fi
 printf 'SHALLOW=%s\n' "$SHALLOW"
 
 # --- 版本序列分析（"这个 bug 在哪个版本修好的"）-----------------------------
-# 从问题版本到修复版本之间，所有 tag 的序列。
-# 这是主场景的核心信息：用户给两个版本，我们要说清"中间的哪个版本开始是好的"。
-# 序列从**问题版本**（含）开始 —— 问题版本之前的 tag 与本次归因无关，不应混入。
+# 与 version_bisect.sh 使用同一套发布线 / 拓扑定序算法（lib.sh）。
+# 序列从**问题版本**（含）开始，问题版本之前的 tag 不混入。
 printf '\n=== 版本序列（问题版本 → 修复版本）===\n'
-SEQ_TAGS=""
-while read -r tname tcommit; do
-  [ -n "$tname" ] || continue
-  # tag 必须能到达修复版本（含修复版本本身）
-  if ! git -C "$REPO" merge-base --is-ancestor "$tcommit" "$FIXED_SHA" 2>/dev/null; then continue; fi
-  # tag 在问题版本的祖先侧（严格早于问题版本）→ 排除。
-  # 问题版本自身的 tag 保留 —— 它是序列的起点（"仍有 bug"的第一个版本）。
-  if git -C "$REPO" merge-base --is-ancestor "$tcommit" "$ISSUE_SHA" 2>/dev/null; then
-    [ "$(git -C "$REPO" rev-parse "$tcommit")" = "$ISSUE_SHA" ] || continue
-  fi
-  SEQ_TAGS="$SEQ_TAGS $tname"
-done < <(list_tags "$REPO")
-printf '区间内的发布版本:%s\n' "${SEQ_TAGS:- (无 tag —— 项目可能未打版本标签)}"
-if [ -z "$SEQ_TAGS" ]; then
+SEQ_TMP=$(mktmpdir)
+select_release_lines "$REPO" "$ISSUE_SHA" "$FIXED_SHA" 0 "$SEQ_TMP"
+if [ "${DR_LINE_COUNT:-0}" = "0" ]; then
+  printf '区间内的发布版本: (无 tag —— 项目可能未打版本标签)\n'
   printf '提示: 该区间没有任何 tag。若项目用 release 分支而非 tag 发版，\n'
   printf '      请改用分支/commit 作为版本锚点，或用 --grep 搜 message 里的版本号。\n'
+  printf 'TAG_SEQUENCE=\n'
 else
-  printf '注意: 修复可能落在其中**任意一个**版本，不一定是用户给的"修复版本"那个。\n'
-  printf '      取证完成后必须用 inspect.sh 的"版本归属"确认**首次包含修复的发布版本**。\n'
+  printf 'RELEASE_LINE_COUNT=%s\n' "$DR_LINE_COUNT"
+  _i=1
+  while [ "$_i" -le "$DR_LINE_COUNT" ]; do
+    _seq=$(cut -f1 "$SEQ_TMP/line_$_i.tsv" | awk '{ printf "%s%s", sep, $0; sep=" " } END { print "" }')
+    _tip=$(cut -f1 "$SEQ_TMP/line_$_i.tip" 2>/dev/null | head -1)
+    if [ "$DR_LINE_COUNT" = "1" ]; then
+      printf '区间内的发布版本: %s\n' "$_seq"
+      printf 'TAG_SEQUENCE=%s\n' "$_seq"
+    else
+      printf '发布线 %s（tip %s）: %s\n' "$_i" "${_tip:-?}" "$_seq"
+      printf 'LINE_%s_TAG_SEQUENCE=%s\n' "$_i" "$_seq"
+    fi
+    _i=$((_i+1))
+  done
+  if [ "$DR_LINE_COUNT" = "1" ]; then
+    printf '注意: 修复可能落在其中**任意一个**版本，不一定是用户给的"修复版本"那个。\n'
+    printf '      取证完成后必须用 inspect.sh 的"版本归属"确认**首次包含修复的发布版本**。\n'
+  else
+    printf '注意: 存在多条发布线，各线版本不可互相比较；逐线分别确认首次包含修复的版本。\n'
+  fi
 fi
-printf 'TAG_SEQUENCE=%s\n' "$(printf '%s' "$SEQ_TAGS" | sed 's/^ //')"
+rm -rf "$SEQ_TMP" 2>/dev/null || true
 
 printf '\n=== 范围概览（含 merge）===\n'
 LOG_ARGS=(log --oneline --no-decorate -n "$LIMIT" "$ISSUE_SHA..$FIXED_SHA")

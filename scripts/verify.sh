@@ -7,41 +7,12 @@
 #             [--fixed FILE] [--run-cmd 'CMD'] [--no-run] [--keep] [--context N]
 #             [--timeout SEC]
 #
-# 安全：所有需要改工作树的操作（bisect / revert）都在**临时 worktree** 中执行，
-#       绝不触碰用户仓库的工作区与索引（--keep 保留临时 worktree 供人工排查）。
+# --run-cmd 三态退出码：0=VERIFIED_BAD，1=VERIFIED_GOOD，125 或其它=UNKNOWN。
+# 只有明确的 1 才算缺陷已消失；非预期退出码和超时均按 UNKNOWN 跳过。
+# --run-cmd 执行用户提供的 shell 命令，并继承当前环境。
 #
-# --run-cmd 的判据约定（决定结论强度）—— 方向不能反：
-#       判据测试「报错触发条件是否仍成立」，采用**三态**返回码：
-#         0   = BAD   缺陷仍然存在
-#         1   = GOOD  缺陷已经消失
-#         125 = UNKNOWN 当前环境/命令异常，无法判断
-#         其它非 0 退出码 = UNKNOWN（**不能**当成 GOOD）
-#
-#       ⚠ --run-cmd 会**执行用户提供的 shell 命令**。命令返回非 0 往往只是
-#         "编译器没装 / 依赖缺失 / 构建环境坏了"，而不是"bug 被修好了"。
-#         所以只有明确的 1 才算 GOOD，其余一律 UNKNOWN（跳过，不下结论）。
-#
-#       git bisect 的原生约定是 0=good / 1-127=bad / 125=skip。
-#       我们的三态与它**恰好同向**：缺陷仍在(0) → git good；缺陷已消失(1) → git bad。
-#       但 `bisect start` 的参数要按 git 语义摆对：**修复版本**在 git 眼里是
-#       "bad"（缺陷已消失）的一端，"问题版本"是 "good" 的一端 —— 这样
-#       "first bad commit" 才真的等于"首个让缺陷消失的提交"。
-#       唯一需要翻译的是 UNKNOWN：判据返回 125 或任何非 0/1 的退出码时，
-#       必须让 git **跳过**该提交，否则"编译器没装"会被误判成"这个提交修好了"。
-#
-#       例（条件仍在 → 0）：
-#         grep -q "error: .FOO_H. undeclared" <(make foo.o 2>&1)   # 编译错误还在
-#         grep -q "strcpy(dst, src)" src/foo.c                     # 危险调用还在
-#       反例（方向反了，会得到无意义结果）：
-#         grep -q "define FOO_H" include/foo.h                     # 这测的是"修复特征存在"
-#       若确实只有"修复特征"可测，用 ! 反转：! grep -q "define FOO_H" include/foo.h
-#
-# --keep：保留验证用的临时 worktree 供人工排查（**真的保留**，不会删掉）。
-#         保留时输出完整路径与可复制的清理命令。
-#
-# --timeout SEC：判据命令的截止时间（默认 300 秒）。判据卡住（等网络/
-#         等 stdin/跑不完的测试/起了守护进程）时，超时后杀掉整棵进程树，
-#         该提交按"无法判断"跳过 —— **不会**被当成"缺陷已消失"。
+# 所有 checkout / bisect / revert 都在临时 worktree 中执行，不触碰用户工作区。
+# --keep 保留 worktree 供排查并输出清理命令；--timeout 默认 300 秒。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib.sh
@@ -88,14 +59,11 @@ CAND=$(resolve_ref "$REPO" "$CAND") || die "候选 commit 无法解析: $CAND"
 CAND_P=$(git -C "$REPO" rev-parse --verify --quiet "${CAND}^" 2>/dev/null || true)
 [ -n "$CAND_P" ] || die "候选 commit 没有父提交（根提交），无法做父提交对比"
 
-# 判据命令的截止时间。写错（非法/非正数）时**明确报错**而不是悄悄用默认值。
-if [ -n "$CRIT_TIMEOUT" ]; then
-  case "$CRIT_TIMEOUT" in
-    ''|*[!0-9]*) die "--timeout 必须是正整数秒数: '$CRIT_TIMEOUT'" ;;
-  esac
-  [ "$CRIT_TIMEOUT" -gt 0 ] || die "--timeout 必须大于 0: '$CRIT_TIMEOUT'"
-fi
-CRIT_TIMEOUT=$(criterion_timeout "$CRIT_TIMEOUT")
+# 判据命令的截止时间。校验集中在 criterion_timeout 里：
+# 显式参数、环境变量 DR_CRITERION_TIMEOUT 哪个非法都**报错**而不是悄悄用默认值
+# —— 用户以为设了 10 秒结果跑满 300 秒，比报错更难察觉。
+CRIT_TIMEOUT=$(criterion_timeout "$CRIT_TIMEOUT") \
+  || die "--timeout / 环境变量 DR_CRITERION_TIMEOUT 非法（详见上方错误信息）"
 
 RES_A="n/a"; RES_B="n/a"; RES_C="n/a"
 if [ "${#PATHS[@]}" -gt 0 ]; then
@@ -127,12 +95,13 @@ printf '路径       %s\n' "${PATHS[*]:-<未限定，符号对比将跳过>}"
 
 # 版本归属（"这个 bug 在哪个版本修好的"）
 version_attribution "$REPO" "$CAND"
-printf '修复版本   %s（首次包含该修复提交的发布版本）\n' "${FIRST_CONTAINING_TAG:-<尚未进入任何发布 tag>}"
-[ -n "$PREVIOUS_TAG" ] && printf '上个版本   %s（仍含此缺陷）\n' "$PREVIOUS_TAG"
 if [ "$AMBIGUOUS_LINES" = "yes" ]; then
-  printf '⚠ 多条发布线包含该修复，各线归属：\n'
+  printf '修复版本   多条发布线（不可跨线比较，各线归属见下）\n'
   printf '%s' "$RELEASE_LINES" | sed 's/^/  /'
   printf '  包含该修复的分支: %s\n' "$BRANCHES_CONTAINING"
+else
+  printf '修复版本   %s（首次包含该修复提交的发布版本）\n' "${FIRST_CONTAINING_TAG:-<尚未进入任何发布 tag>}"
+  [ -n "$PREVIOUS_TAG" ] && printf '上个版本   %s（仍含此缺陷）\n' "$PREVIOUS_TAG"
 fi
 echo "################################################################"
 
@@ -199,12 +168,7 @@ fi
 
 # 已修复代码行落点（B 的最强形态）
 if [ -n "$FIXED" ] && [ -f "$FIXED" ] && [ "${#PATHS[@]}" -gt 0 ]; then
-  # **遍历全部路径**，不是只看第一个。旧实现只取 ${PATHS[0]}，
-  # 修复落在第二个文件里时这一节会整段为空 —— 而这是判定"强候选"
-  # 最直接的证据，丢掉它等于把强候选降成弱候选。
-  #
-  # 统计按**全部路径累计**：修复代码行要"在任一候选路径里出现、且在所有父路径里都不出现"
-  # 才算落点成立。跨文件的修复（一半在 a.c、一半在 b.c）必须能合并判定。
+  # 遍历全部路径并累计：修复行在任一候选路径出现、且在所有父路径都不出现才算落点
   YES_C=0; NO_P=0; N=0
   echo
   printf -- '--- 「已修复代码」行落点（理想：候选 YES / 父 NO）---\n'
@@ -246,17 +210,7 @@ if [ -n "$AA" ] && [ -n "$BB" ]; then
   RES_A="static-only"
 fi
 
-# --- 临时 worktree 生命周期管理 ------------------------------------------------
-#
-# 关键约束：
-#   1. --keep 必须**先判断再删除**。旧实现先 `worktree remove` 再看 KEEP，
-#      结果打印"已保留"但目录其实已经没了 —— 用户照着提示去调试会扑空。
-#   2. 方法 A 与方法 C 的 worktree 生命周期必须统一管理，
-#      不能各写一套 trap（多个 trap 会互相覆盖，导致 worktree 泄漏）。
-#   3. 正常退出、异常退出、Ctrl+C(SIGINT)、SIGTERM 都要能清理。
-#
-# 实现：用一个全局的 EXIT trap 统一清理；--keep 时**跳过删除**并打印
-#       完整、可复制的路径与清理命令。
+# --- 临时 worktree 生命周期管理：统一由 EXIT/INT/TERM trap 清理，--keep 时跳过删除
 WT_LIST=""        # 需要清理的 worktree 路径（空格分隔）
 WT_TMPDIRS=""     # 需要删除的临时父目录
 
@@ -268,6 +222,7 @@ wt_register() {  # $1 = worktree 路径；$2 = 临时父目录
 
 wt_cleanup() {
   local rc=$?
+  dr_kill_active
   local w d
   if [ "$KEEP" = "1" ]; then
     # 保留模式：**不删** worktree。只在确有保留项时打印提示。
@@ -295,8 +250,7 @@ wt_cleanup() {
   return $rc
 }
 
-# 无论是否提供 --run-cmd，方法 C 也会建 worktree —— 所以 trap 必须**总是**装上，
-# 否则方法 C 的 worktree 会泄漏。
+# 方法 A 与方法 C 都依赖该 trap 清理 worktree
 trap wt_cleanup EXIT
 trap 'wt_cleanup; exit 130' INT TERM
 
@@ -315,25 +269,9 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
     else
       wt_register "$WT" "$TMP"
       BOUT="$TMP/bisect.out"
-      # 判据写成脚本文件再执行，而不是 `bisect run bash -c "<cmd>"`：
-      # git bisect run 内部会用 /bin/sh -c 拼接整条命令，嵌套引号在不同
-      # 平台的 sh（Linux 的 dash vs macOS 的 bash 3.2 POSIX mode）里解析规则不同，
-      # 判据里的双引号会被吃掉。走脚本文件就没有这一层引号嵌套。
-      #
-      # 判据脚本内部按**三态约定**返回：
-      #   0 = BAD(缺陷仍在) 1 = GOOD(缺陷已消失) 125 = UNKNOWN(跳过)
-      #
-      # git bisect run 的原生约定是 0=good / 1-127=bad / 125=skip。
-      # 我们的约定与它**恰好同向**：缺陷仍在(0) → git good；缺陷已消失(1) → git bad。
-      # 前提是 `bisect start` 的参数要按 git 的语义摆对（见下）。
-      #
-      # 唯一需要翻译的是 UNKNOWN：判据返回 125 或任何非 0/1 的退出码时，
-      # 必须让 git **跳过**这个提交（exit 125），而不是当成 "bad"（缺陷已消失）。
-      # 否则"编译器没装"这类构建失败会被误判成"这个提交修好了 bug"。
+      # 判据写成独立脚本文件，避免 git bisect run 内部 /bin/sh -c 拼接引号；
+      # 用户命令也写入独立文件，保持与直接执行相同的 shell 语义。
       CRIT="$TMP/criterion.sh"
-      # 用户命令写进**独立文件**，不内嵌进引号字符串 ——
-      # 内嵌时的引号转义很容易出错（命令里有单引号、反引号、$ 等都会踩坑）。
-      # 写文件后由 `bash <file>` 执行，语义与用户直接敲这条命令一致。
       USERCMD="$TMP/user_criterion.sh"
       {
         printf '#!/usr/bin/env bash\n'
@@ -341,56 +279,32 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
         printf '%s\n' "$RUNCMD"
       } > "$USERCMD"
       chmod +x "$USERCMD" 2>/dev/null || true
+
+      # 复用 lib.sh 的 dr_run_criterion：退出码经 rc_file 传递，并统一处理超时
       {
         printf '#!/usr/bin/env bash\n'
-        printf '# --- 带截止时间执行判据（防卡死）---\n'
-        printf '# git bisect run 会**逐个提交**调用本脚本。判据若卡住\n'
-        printf '# （等网络/等 stdin/跑不完的测试/起了守护进程），\n'
-        printf '# 整个 bisect 就会挂死 —— 所以必须有截止时间。\n'
-        printf '#\n'
-        printf '# 超时后杀掉**整棵进程树**：只杀顶层进程会留下孤儿继续跑\n'
-        printf '# （make → cc → ld 这种嵌套很常见）。\n'
-        printf '#\n'
+        printf '# 判据脚本：带截止时间执行用户判据，并把三态翻译成 git bisect 语义。\n'
+        printf '# 复用 lib.sh —— 不要在这里重写一套超时逻辑（见 verify.sh 里的说明）。\n'
+        printf '. "%s" || exit 125\n' "$HERE/lib.sh"
+        printf '\n'
+        printf '# 判据命令在独立文件里（避免引号嵌套问题）\n'
+        printf 'dr_run_criterion "%s" "$(cat "%s")" "%s"\n' "$WT" "$USERCMD" "$CRIT_TIMEOUT"
+        printf 'rc="$DR_CRIT_RAW_RC"\n'
+        printf '\n'
         printf '# 超时 → 125 → git **跳过**该提交（与"无法判断"同类）。\n'
         printf '# 绝不能当成 "bad"（缺陷已消失）—— 那会得出一个基于\n'
         printf '# 超时假象的修复结论，比没有结论更糟。\n'
-        printf 'LIMIT=%s\n' "$CRIT_TIMEOUT"
-        printf 'OUT=$(mktemp)\n'
-        printf 'if command -v timeout >/dev/null 2>&1; then\n'
-        printf '  timeout -k 5 "$LIMIT" bash "%s" >"$OUT" 2>&1 </dev/null\n' "$USERCMD"
-        printf '  rc=$?\n'
-        printf 'else\n'
-        printf '  # 纯 bash 回退（macOS 没有 coreutils timeout）：\n'
-        printf '  # set -m 让后台作业成为独立进程组的组长，\n'
-        printf '  # 于是 `kill -- -PID` 能整组杀掉。\n'
-        printf '  set -m\n'
-        printf '  ( exec bash "%s" ) >"$OUT" 2>&1 </dev/null &\n' "$USERCMD"
-        printf '  pid=$!\n'
-        printf '  set +m\n'
-        printf '  rc=125; elapsed=0\n'
-        printf '  while kill -0 "$pid" 2>/dev/null; do\n'
-        printf '    if [ "$elapsed" -ge "$LIMIT" ]; then\n'
-        printf '      kill -TERM -- "-$pid" 2>/dev/null || true\n'
-        printf '      sleep 1\n'
-        printf '      kill -KILL -- "-$pid" 2>/dev/null || true\n'
-        printf '      kill -KILL "$pid" 2>/dev/null || true\n'
-        printf '      rc=124\n'
-        printf '      break\n'
-        printf '    fi\n'
-        printf '    sleep 1; elapsed=$((elapsed+1))\n'
-        printf '  done\n'
-        printf '  wait "$pid" 2>/dev/null || true\n'
-        printf 'fi\n'
-        printf 'cat "$OUT"; rm -f "$OUT"\n'
-        printf 'if [ "$rc" = "124" ]; then\n'
-        printf '  echo "判据超时（超过 ${LIMIT} 秒）—— 跳过该提交" >&2\n'
+        printf 'if [ "$DR_CRIT_TIMED_OUT" = "yes" ]; then\n'
+        printf '  echo "判据超时（超过 %s 秒）—— 跳过该提交" >&2\n' "$CRIT_TIMEOUT"
         printf '  exit 125\n'
         printf 'fi\n'
-        printf '# --- 三态翻译（由 verify.sh 自动追加）---\n'
+        printf '\n'
+        printf '# --- 三态翻译 ---\n'
+        printf '# 0=缺陷仍在 → git good；1=缺陷已消失 → git bad；其余 → 跳过\n'
         printf 'case "$rc" in\n'
-        printf '  0)   exit 0   ;;\n'   # 缺陷仍在   → git good
-        printf '  1)   exit 1   ;;\n'   # 缺陷已消失 → git bad
-        printf '  125) exit 125 ;;\n'   # 显式跳过
+        printf '  0)   exit 0   ;;\n'
+        printf '  1)   exit 1   ;;\n'
+        printf '  125) exit 125 ;;\n'
         printf '  *)   echo "判据返回 ${rc}（非 0/1/125）—— 视为无法判断（跳过该提交）" >&2\n'
         printf '       exit 125 ;;\n'
         printf 'esac\n'
@@ -398,11 +312,8 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
       chmod +x "$CRIT" 2>/dev/null || true
       set +e
       {
-        # git bisect start <bad> <good>：第一个参数是"坏"的一端。
-        # 我们要找的是"首个让缺陷**消失**的提交"，所以在 git 的语义里
-        # 缺陷已消失的一端（BB，修复版本）才是 "bad"，缺陷仍在的一端
-        # （AA，问题版本）是 "good"。这样 git 找到的 first 'bad' commit
-        # 才是我们要的"首个修复提交"。
+        # 修复版本 BB 作为 git 的 bad 端，问题版本 AA 作为 good 端，
+        # 这样 first bad commit 就是首个让缺陷消失的提交。
         git -C "$WT" bisect start "$BB" "$AA"
         git -C "$WT" bisect run "$CRIT"
       } > "$BOUT" 2>&1
@@ -412,14 +323,8 @@ if [ -n "$RUNCMD" ] && [ "$NO_RUN" = "0" ]; then
       set -e
       tail -n 25 "$BOUT" || true
 
-      # ⚠ 重要：git 在**所有提交都被跳过**时，输出的是
-      #     "The first 'bad' commit could be any of:" + 候选列表
-      # 它的措辞里同样含有 "first 'bad' commit" —— 会被上面的正则误匹配，
-      # 于是把"一个提交都没测成"当成"成功定位到 first bad commit"。
-      #
-      # 这在判据超时时必然发生（全部跳过）—— 结论会变成"方法 A 通过"，
-      # 而实际上**什么都没验证**。那是一个基于超时假象的假结论，
-      # 比没有结论糟糕得多。所以这里必须先识别这种情况。
+      # 全部跳过时 git 会输出 "The first 'bad' commit could be any of:"，
+      # 同样包含 first 'bad' commit 字样，必须先排除这种误匹配。
       SKIPPED_ALL=0
       if grep -qE "only 'skip'ped commits left|could be any of|cannot bisect more" "$BOUT"; then
         SKIPPED_ALL=1
