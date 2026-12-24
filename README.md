@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.5-blue?style=flat-square" alt="Version 0.1.5" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/git-2.20%2B-F05032?style=flat-square&logo=git&logoColor=white" alt="Git 2.20+" />
   <img src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.8+" />
@@ -51,7 +51,7 @@
 
 ## 快速开始
 
-把 skill 装进 Claude Code，然后给它三样东西：**报错信息**、**出错的代码路径**、**版本区间**。
+把 skill 装进 Claude Code，然后给它**报错信息**与**版本区间**；**出错的代码路径**最好一起提供，缺失时 skill 会先从日志/堆栈抽符号并搜索定位，不会直接拒绝取证。
 
 ### 安装
 
@@ -243,7 +243,7 @@ Defect Resolution 会输出：
 出问题的地方：src/session.py 第 80-95 行
 ```
 
-私有仓库在本地取证，脚本不主动联网；代码、报错内容、commit message 不会被发送到外部服务。需要显式关闭 Git 网络协议与 fetch 时使用 `acquire.sh --offline`（它不是操作系统级隔离）。
+私有仓库在本地取证，取证脚本自身不发起网络请求，也不会把代码、报错内容、commit message 发送到外部服务（用户通过 `--run-cmd` 提供的命令除外，它会继承当前权限、环境变量、代理与网络能力）。需要显式关闭 Git 网络协议与 fetch 时使用 `acquire.sh --offline`：它只约束 Git 自身的网络协议与代理并跳过 fetch，不是操作系统级网络隔离。
 
 ---
 
@@ -325,7 +325,7 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 且之后没有 `VERIFIED_BAD` 时才输出 `FIX_VERSION`。`BAD → UNKNOWN → GOOD`、
 `GOOD → BAD` 回归、缺少坏版本基线或多发布线分别由 `ATTRIBUTION_STATUS`
 （`UNKNOWN_GAP` / `REGRESSION` / `NO_VERIFIED_BAD` / `NO_VERIFIED_GOOD` /
-`MULTIPLE_RELEASE_LINES`）标识，并给出 `EARLIEST_VERIFIED_GOOD`、
+`MULTIPLE_RELEASE_LINES` / `HEURISTIC_ONLY`）标识，并给出 `EARLIEST_VERIFIED_GOOD`、
 `LAST_VERIFIED_BAD`、`UNKNOWN_GAP` 与 `FIX_VERSION_RANGE`。
 
 **执行深度分层。** 快速模式用于已知修复 commit 的解释任务；标准模式执行版本判定、
@@ -337,7 +337,7 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 **证据加权而非计数。** 命中"已修复代码的原文行"（权重 5）远强于命中"同目录下另一个文件被改过"（权重 1）。排序反映的是证据强度，不是出现次数。
 
 **无法判断就说无法判断。** 判据命令因环境问题失败、文件被重命名读不出来、
-多条发布线无法确定用哪条 —— 工具输出 `UNKNOWN` 或歧义标记，**不猜**。
+多条发布线无法确定用哪条、仅有自动代码比较 —— 工具输出 `UNKNOWN`、`HEURISTIC_ONLY` 或歧义标记，**不猜**。
 一个基于环境故障的"已修复"结论比没有结论更糟糕。
 
 **验证是硬性的。** 阶段 4 至少两种方法交叉验证，跑不了就明说"无法验证"并降级可信度 —— 不用推测填空。
@@ -351,7 +351,7 @@ Defect Resolution 把这件事变成一条**可复现、可审计、可交叉验
 | 输入 | 必需 | 形态 | 缺失时怎么办 |
 |---|:---:|---|---|
 | 报错信息 | ✅ | 完整日志 / 堆栈 / 编译错误 | — |
-| 问题代码路径 | ✅ | `文件[:函数][:行范围]` | — |
+| 问题代码路径 | 建议 | `文件[:函数][:行范围]` | 从日志/堆栈抽符号并做符号搜索、全仓 pickaxe 与跨路径定位；仍无法定位则说明证据不足并降级 |
 | 仓库 | ✅ | **本地目录**（开源仓库副本 / 私有项目）或 `https://…/owner/repo.git` | — |
 | 问题版本 | 强烈建议 | tag / branch / commit / 本地 HEAD | 取修复 commit 的父提交 |
 | 修复版本 | 建议 | tag / branch / commit | **可以不给** —— 省略或写 `-` 表示"不清楚是否已修复"，按仓库最新代码处理（见下方降级链） |
@@ -410,11 +410,11 @@ skill 自带 8 个取证脚本，都可以直接单独调用。
 |---|---|---|
 | `acquire.sh` | 阶段 0：获取仓库 | `--dest` `--checkout` `--full` `--offline`（关闭 Git 网络协议与 fetch，非系统级隔离） |
 | `anchor.sh` | 阶段 1：版本锚点 | `--path` `--limit`；修复版本传 `-` 进入降级模式 |
-| `version_bisect.sh` | 阶段 1.5：**版本维度**判定 | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
+| `version_bisect.sh` | 阶段 1.5：**版本维度**判定 | `--path` `--range` `--range-path` `--contains` `--contains-path` `--sym` `--sym-path` `--missing` `--missing-path` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
 | `extract_symbols.py` | 阶段 2：符号/关键词抽取 | `--kind syms\|greps\|paths` |
 | `collect.sh` | 阶段 2：六通道取证 | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` `--no-G` `--min-weight` |
 | `inspect.sh` | 阶段 3：候选语义卡片 + 版本归属 | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` `--no-run` |
+| `verify.sh` | 阶段 4：三种验证方法 | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--mainline` `--keep` `--no-run` |
 | `report.sh` | 最新版仍未修复时：社区 issue 草稿 / 修改建议；`--report` 生成完整分析报告骨架（预填锚点卡 / 版本归属 / VERIFY 行） | 常规草稿由 `version_bisect.sh` 自动调用；`--report` 在阶段 6 写报告前调用 |
 
 **判据三态约定**（`version_bisect.sh` 与 `verify.sh` 完全一致）：
@@ -440,6 +440,8 @@ skill 自带 8 个取证脚本，都可以直接单独调用。
 > 把它当成 `GOOD` 会输出一个基于超时假象的修复结论，比没有结论糟糕得多。
 >
 > 判据确实要跑很久时用 `--timeout 1800` 之类的更宽时限。
+>
+> 自动判据（只给 `--path`）只报告代码片段 `UNCHANGED` / `CHANGED`，不能证明缺陷是否修复：此时输出 `ATTRIBUTION_STATUS=HEURISTIC_ONLY` 与 `AUTO_TABLE`，**不会输出确定的 `FIX_VERSION`**。多路径请用 `--missing-path PATH=TEXT` 等绑定式参数；merge commit 反向验证默认 `--mainline 1`。
 
 `collect.sh` 的输出是**加权证据表**，机器可读行格式：
 

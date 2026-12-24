@@ -38,13 +38,14 @@
 
 | 字段 | 含义 |
 |---|---|
-| `ATTRIBUTION_STATUS` | `VERIFIED` / `UNKNOWN_GAP` / `NO_VERIFIED_BAD` / `NO_VERIFIED_GOOD` / `REGRESSION` / `MULTIPLE_RELEASE_LINES` |
+| `ATTRIBUTION_STATUS` | `VERIFIED` / `UNKNOWN_GAP` / `NO_VERIFIED_BAD` / `NO_VERIFIED_GOOD` / `REGRESSION` / `MULTIPLE_RELEASE_LINES` / `HEURISTIC_ONLY` |
 | `FIX_VERSION` | 仅在 `ATTRIBUTION_STATUS=VERIFIED` 时非空：首个 `VERIFIED_GOOD` 之前全部为 `VERIFIED_BAD`，且之后没有 `VERIFIED_BAD` |
 | `EARLIEST_VERIFIED_GOOD` | 序列中最早已验证修复的版本（即使存在缺口或回归） |
 | `LAST_VERIFIED_BAD` | 序列中最后一个已验证仍含缺陷的版本 |
 | `UNKNOWN_GAP` | 最早 GOOD 之前无法判定的版本（无 GOOD 时列出所有 UNKNOWN） |
 | `FIX_VERSION_RANGE` | 由最后已验证坏版本到最早已验证好版本构成的候选区间 |
 | `REGRESSION` / `REGRESSION_VERSIONS` | GOOD 之后再次出现 VERIFIED_BAD 时标记 |
+| `AUTO_CRITERION` / `AUTO_TABLE` / `AUTO_EARLIEST_CHANGED` | 仅自动判据模式输出：代码比较结果为 `UNCHANGED` / `CHANGED` / `UNKNOWN`，不等同于缺陷状态 |
 
 状态判定示例：
 
@@ -57,6 +58,24 @@
 | GOOD → GOOD | `NO_VERIFIED_BAD` | 空 |
 | BAD → UNKNOWN → UNKNOWN | `NO_VERIFIED_GOOD` | 空 |
 | BAD → GOOD → BAD | `REGRESSION` | 空 |
+| 仅自动代码比较（任意 CHANGED/UNCHANGED） | `HEURISTIC_ONLY` | 空 |
+
+## 自动判据的边界
+
+只提供 `--path` 而不提供 `--contains` / `--sym` / `--missing` / `--run-cmd` 时，脚本对每个路径分别从坏版本提取基线，并在后续版本比较该路径的代码片段是 `UNCHANGED` 还是 `CHANGED`。代码片段变化只能说明发生改动，不能证明缺陷消失（增加日志、注释、格式化或重构都可能改变片段而缺陷仍在）；因此这种情况下：
+
+- 逐版本状态一律保持 `UNKNOWN`；
+- `ATTRIBUTION_STATUS=HEURISTIC_ONLY`，`FIX_VERSION` 为空；
+- 只输出 `AUTO_CRITERION=HEURISTIC_ONLY`、`AUTO_TABLE=tag=CHANGED/UNCHANGED,...` 与 `AUTO_EARLIEST_CHANGED` 作为候选筛查线索。
+
+要输出 `FIX_VERSION`，必须使用显式判据（`--contains` / `--sym` / `--missing` 或路径绑定形式 `--*-path PATH=VALUE`）或 `--run-cmd`，并满足对应的证据条件。
+
+## 多路径判据语义
+
+- 全局 `--contains` / `--sym`：坏版本中任一候选路径存在该文本才有效；后续任一候选路径仍含它即 BAD，全部不含且路径均可读才满足。
+- 全局 `--missing`：坏版本中所有候选路径都不含它才有效；后续任一候选路径出现它即满足，不能要求每个路径都出现。
+- 路径绑定 `--contains-path PATH=TEXT`、`--sym-path PATH=SYM`、`--missing-path PATH=TEXT`：判据只作用于指定路径，不同路径可绑定不同判据；绑定路径会自动加入检查路径集合。`--range-path PATH=S,E` 为自动比较的指定路径设置行范围。
+- 多个判据之间为 AND：任一判据明确不满足为 BAD；否则任一检查路径不可读/无法确认为 UNKNOWN；全部满足才为 GOOD。文件被删除、重命名或无法读取时不得判为 GOOD。
 
 多发布线时脚本输出 `RELEASE_LINE_COUNT`、每条线的 `LINE_i_*` 字段，以及顶层 `ATTRIBUTION_STATUS=MULTIPLE_RELEASE_LINES` 与空 `FIX_VERSION`。
 

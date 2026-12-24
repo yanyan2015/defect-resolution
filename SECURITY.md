@@ -45,7 +45,7 @@
 
 ## 私有仓库与 `--offline`
 
-`acquire.sh --offline` 设置 `GIT_TERMINAL_PROMPT=0`、`GIT_ASKPASS=true`、`GIT_ALLOW_PROTOCOL=none`，清空代理变量，跳过 fetch，并强制完整 clone（blobless 首次取 blob 需要网络）。该选项关闭 Git 通过自身协议发起的网络访问，不是操作系统级网络隔离；它也不能阻止用户通过 `--run-cmd` 执行的命令访问网络。
+`acquire.sh --offline` 设置 `GIT_TERMINAL_PROMPT=0`、`GIT_ASKPASS=true`、`GIT_ALLOW_PROTOCOL=none`，清空代理变量，跳过 fetch，并强制完整 clone（blobless 首次取 blob 需要网络）。它关闭的是 Git 自身的网络协议与代理访问并跳过 fetch；**不是操作系统级网络隔离**，不能限制进程直接建连接，也不能阻止用户通过 `--run-cmd` 执行的命令继承环境、代理和网络能力访问网络。
 
 对私有仓库，优先使用本地路径。远程 clone 与 fetch 会访问远端并暴露查询意图，应先取得用户授权。工具不读取 `~/.ssh`、`~/.aws` 等与取证无关的凭据目录。
 

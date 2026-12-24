@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lib.sh —— defect-resolution 取证脚本的共用函数。
 # 只被同目录脚本 source，不单独执行。
-# 兼容：Git Bash (MINGW64) / Linux / macOS，bash 4+。
+# 兼容：Git Bash (MINGW64) / Linux / macOS，bash 3.2+（不使用 Bash 4 专有语法）。
 
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
@@ -575,8 +575,11 @@ criterion_timeout() {
 
 # 杀掉一个进程组（先 TERM 后 KILL）。
 # $1 = PGID（进程组 id，通常等于该组组长的 pid）。
+DR_KILL_FALLBACK=""
+# shellcheck disable=SC2034  # 诊断状态：调用方/测试读取（leader-only|failed）
 kill_process_group() {
   local pgid="$1" sig="${2:-TERM}"
+  DR_KILL_FALLBACK=""
   [ -n "$pgid" ] || return 0
   # `kill -- -PGID` 需要 "--" 挡住以 "-" 开头的参数被当成选项。
   if kill -"$sig" -- "-$pgid" 2>/dev/null; then
@@ -586,12 +589,26 @@ kill_process_group() {
     return 0
   fi
   # 组 kill 失败的平台（例如不支持负数 PGID 的受限 Git Bash）退化到杀组长
-  kill -"$sig" "$pgid" 2>/dev/null || true
+  if kill -"$sig" "$pgid" 2>/dev/null; then
+    DR_KILL_FALLBACK="leader-only"
+    warn "无法按进程组向 PGID ${pgid} 发送 ${sig}，已降级为只终止组长进程；其子进程可能仍未退出"
+    return 0
+  fi
+  # 进程已经退出不是错误；只有仍存活却无法终止时才报告失败。
+  if kill -0 "$pgid" 2>/dev/null; then
+    DR_KILL_FALLBACK="failed"
+    warn "无法终止 PGID ${pgid}（信号 ${sig}，进程仍存活）—— 可能权限不足"
+  fi
   return 0
 }
 
 # 轮询用的 sleep。优先用小数秒（快），平台不支持时退回 1 秒。
-DR_SLEEP_FRACTIONAL="auto"
+# 允许显式设置 yes/no 以便回归测试模拟“小数 sleep 不可用”的平台。
+DR_SLEEP_FRACTIONAL="${DR_SLEEP_FRACTIONAL:-auto}"
+case "$DR_SLEEP_FRACTIONAL" in
+  yes|no|auto) ;;
+  *) DR_SLEEP_FRACTIONAL="auto" ;;
+esac
 dr_sleep_tick() {
   case "$DR_SLEEP_FRACTIONAL" in
     yes) sleep 0.2; return 0 ;;
@@ -647,21 +664,26 @@ dr_exec_with_timeout() {
   DR_ACTIVE_PGID="$pid"
   [ "$had_m" = "1" ] || set +m
 
-  # 轮询等待；超时后先 TERM 进程组，等待约 1 秒再 KILL
-  local ticks=0 tick_limit=$((limit * 5))
+  # 基于实际经过秒数判断截止时间（Bash 内建 SECONDS）。
+  # 不能用固定 tick 数：小数 sleep 不可用时每次 tick 是 1 秒，固定 5 tick/秒
+  # 会把 --timeout 60 变成 300 秒。
+  local start_s=$SECONDS
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$ticks" -ge "$tick_limit" ]; then
+    if [ $((SECONDS - start_s)) -ge "$limit" ]; then
       kill_process_group "$pid" TERM
-      # 最多等待 5 tick（约 1 秒）后发送 KILL
-      local grace=0
-      while [ "$grace" -lt 5 ] && kill -0 "$pid" 2>/dev/null; do
-        dr_sleep_tick; grace=$((grace+1))
+      # 最多等待约 1 秒让 TERM 生效（同样按实际时间，不按 tick 数）
+      local grace_start=$SECONDS
+      while kill -0 "$pid" 2>/dev/null && [ $((SECONDS - grace_start)) -lt 1 ]; do
+        dr_sleep_tick
       done
       if kill -0 "$pid" 2>/dev/null; then
         kill_process_group "$pid" KILL
         dr_sleep_tick
       fi
-      kill -KILL "$pid" 2>/dev/null || true
+      # 兜底：只有组长仍存活时才补发 KILL，避免对已退出进程重复发信号
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
       wait "$pid" 2>/dev/null || true
       DR_EXEC_STATUS="timeout"
       DR_ACTIVE_PGID=""
@@ -670,7 +692,6 @@ dr_exec_with_timeout() {
       return 124
     fi
     dr_sleep_tick
-    ticks=$((ticks+1))
   done
 
   # 从 rc_file 取真实退出码；没有写入按 125 处理

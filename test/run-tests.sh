@@ -788,9 +788,25 @@ if scenario "auto_criterion_midfile_fix"; then
   { echo "#include <stdio.h>"; echo "int f(void) {"; echo "    return 2;"; echo "}"; } > src/a.c
   git commit -qam fix >/dev/null; git tag v2.0.0
 
+  # 自动判据只能报告代码片段变化，不能把“内容变了”当成“缺陷修好了”。
   OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0.0 v2.0.0 --path src/a.c 2>&1)
-  assert_contains "$OUT" "FIX_VERSION=v2.0.0" "自动判据（无显式判据）定位到修复版本"
-  assert_contains "$OUT" "STILL_BROKEN_BEFORE=v1.0.0" "上一个仍含缺陷版本算对"
+  assert_contains "$OUT" "ATTRIBUTION_STATUS=HEURISTIC_ONLY" "仅自动判据时归因状态为 HEURISTIC_ONLY"
+  assert_contains "$OUT" "AUTO_CRITERION=HEURISTIC_ONLY" "输出 AUTO_CRITERION=HEURISTIC_ONLY"
+  assert_contains "$OUT" "v1.0.0=UNKNOWN,v2.0.0=UNKNOWN" "自动判据下逐版本状态保持 UNKNOWN"
+  assert_contains "$OUT" "AUTO_TABLE=v1.0.0=UNCHANGED,v2.0.0=CHANGED," "自动比较区分 UNCHANGED 与 CHANGED"
+  assert_contains "$OUT" "AUTO_EARLIEST_CHANGED=v2.0.0" "自动比较给出最早变化版本作为线索"
+  if printf '%s\n' "$OUT" | grep -qx 'FIX_VERSION='; then
+    ok "自动判据不输出 FIX_VERSION"
+  else
+    bad "自动判据输出了 FIX_VERSION（把代码变化当成缺陷修复）"
+  fi
+  assert_not_contains "$OUT" "FIX_VERSION=v2.0.0" "自动判据没有伪造确定修复版本"
+
+  # 显式判据仍然能定位到真正修复版本
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0.0 v2.0.0 --path src/a.c \
+        --contains 'return 1;' 2>&1)
+  assert_contains "$OUT" "FIX_VERSION=v2.0.0" "显式 --contains 判据仍能定位修复版本"
+  assert_contains "$OUT" "STILL_BROKEN_BEFORE=v1.0.0" "显式判据的上一个缺陷版本算对"
   cd "$ROOT" || exit 1
 mark_done
 fi
@@ -2187,8 +2203,11 @@ if scenario "verify_preserves_user_worktree"; then
 
   printf 'int f(void){ FIXED_MARKER; } /* LOCAL_CHANGE */\n' > src/a.c
   printf 'user notes\n' > untracked.txt
+  printf 'staged change\n' > staged.txt
+  git add staged.txt
   BEFORE_STATUS=$(git status --porcelain)
   BEFORE_FILE=$(cat src/a.c)
+  BEFORE_INDEX=$(git diff --cached --name-only)
 
   OUT=$(bash "$S/verify.sh" "$REPO" "$FIXC" --A v1.0 --B v2.0 --path src/a.c \
         --sym BUG_MARKER --run-cmd 'grep -q BUG_MARKER src/a.c' 2>&1)
@@ -2201,6 +2220,8 @@ if scenario "verify_preserves_user_worktree"; then
   [ "$BEFORE_FILE" = "$AFTER_FILE" ] && ok "verify 后用户修改的文件内容不变" \
                                      || bad "verify 覆盖了用户的工作区文件"
   [ -f untracked.txt ] && ok "verify 没有删除用户未跟踪文件" || bad "用户未跟踪文件丢失"
+  [ "$(git diff --cached --name-only)" = "$BEFORE_INDEX" ] && ok "verify 没有改动用户暂存区" \
+    || bad "verify 改动了用户暂存区"
   WT_N=$(git -C "$REPO" worktree list | wc -l | tr -d ' ')
   [ "$WT_N" = "1" ] && ok "verify 结束后无残留 worktree" || bad "verify 残留 ${WT_N} 个 worktree"
   cd "$ROOT" || exit 1
@@ -2262,6 +2283,480 @@ if scenario "skill_docs_contract"; then
   assert_contains "$(cat "$S/collect.sh")" "--min-weight" "collect.sh 存在 --min-weight"
 mark_done
 fi
+
+# ============================================================================
+# 场景 50：自动判据只能报告变化，不能证明修复（日志/注释/格式/重构/跨文件）
+# ============================================================================
+if scenario "auto_criterion_heuristic_cases"; then
+  REPO=$(new_repo autoheuristic)
+  cd "$REPO" || exit 1
+  printf 'int f(void){ BUG_MARK; return 1; }\n' > src/a.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int f(void){ log_debug("x"); BUG_MARK; return 1; }\n' > src/a.c
+  git commit -qam "only add log" >/dev/null; git tag v1.1
+  printf 'int f(void){ /* comment */ log_debug("x"); BUG_MARK; return 1; }\n' > src/a.c
+  git commit -qam "only add comment" >/dev/null; git tag v1.2
+  printf 'int f(void) {   /* comment */ log_debug("x"); BUG_MARK;   return 1; }\n' > src/a.c
+  git commit -qam "only reformat" >/dev/null; git tag v1.3
+  printf 'int g(void){ int tmp = 1; /* comment */ log_debug("x"); BUG_MARK; return tmp; }\n' > src/a.c
+  git commit -qam "refactor but bug remains" >/dev/null; git tag v1.4
+  printf 'int f(void){ return 0; }\n' > src/a.c
+  git commit -qam "real fix" >/dev/null; git tag v1.5
+
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.5 --path src/a.c 2>&1)
+  assert_contains "$OUT" "v1.0=UNKNOWN,v1.1=UNKNOWN,v1.2=UNKNOWN,v1.3=UNKNOWN,v1.4=UNKNOWN,v1.5=UNKNOWN," \
+    "自动判据下所有版本都不是 VERIFIED_GOOD/BAD"
+  assert_contains "$OUT" "AUTO_TABLE=v1.0=UNCHANGED,v1.1=CHANGED,v1.2=CHANGED,v1.3=CHANGED,v1.4=CHANGED,v1.5=CHANGED," \
+    "日志/注释/格式/重构/修复都只报告 CHANGED"
+  assert_contains "$OUT" "ATTRIBUTION_STATUS=HEURISTIC_ONLY" "仅代码变化时归因为 HEURISTIC_ONLY"
+  assert_not_contains "$OUT" "FIX_VERSION=v1.5" "自动判据没有把真实修复之外的 CHANGED 当成确定修复"
+  if printf '%s\n' "$OUT" | grep -qx 'FIX_VERSION='; then
+    ok "自动判据不输出 FIX_VERSION（包括真实修复）"
+  else
+    bad "自动判据在只有代码变化时输出了 FIX_VERSION"
+  fi
+
+  # 同一历史改用显式判据：日志/注释/格式/重构后缺陷仍在，直到 v1.5 才消失
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.5 --path src/a.c --contains 'BUG_MARK' 2>&1)
+  assert_contains "$OUT" "v1.1=VERIFIED_BAD" "显式判据：只加日志仍为 BAD"
+  assert_contains "$OUT" "v1.2=VERIFIED_BAD" "显式判据：只加注释仍为 BAD"
+  assert_contains "$OUT" "v1.3=VERIFIED_BAD" "显式判据：只改格式仍为 BAD"
+  assert_contains "$OUT" "v1.4=VERIFIED_BAD" "显式判据：重构后仍为 BAD"
+  assert_contains "$OUT" "v1.5=VERIFIED_GOOD" "显式判据：真正修复才为 GOOD"
+  assert_contains "$OUT" "FIX_VERSION=v1.5" "显式判据定位到真正修复版本"
+
+  # 代码未变化但其他文件修复：自动判据不能下结论，显式多路径判据可以
+  REPO2=$(new_repo autofile)
+  cd "$REPO2" || exit 1
+  printf 'int a(void){ return 1; }\n' > src/a.c
+  printf 'int b(void){ return BUG_MARK; }\n' > src/b.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int b(void){ return 0; }\n' > src/b.c
+  git commit -qam "fix in other file" >/dev/null; git tag v1.1
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.1 --path src/a.c 2>&1)
+  assert_contains "$OUT" "AUTO_TABLE=v1.0=UNCHANGED,v1.1=UNCHANGED," "路径未变化时自动比较为 UNCHANGED"
+  assert_contains "$OUT" "ATTRIBUTION_STATUS=HEURISTIC_ONLY" "跨文件修复时自动判据仍不能确定"
+  if printf '%s\n' "$OUT" | grep -qx 'FIX_VERSION='; then
+    ok "路径未变化时自动判据不输出 FIX_VERSION"
+  else
+    bad "路径未变化时自动判据输出了 FIX_VERSION"
+  fi
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.1 --path src/a.c --path src/b.c \
+        --contains 'BUG_MARK' 2>&1)
+  assert_contains "$OUT" "FIX_VERSION=v1.1" "显式多路径判据发现跨文件修复"
+
+  # 无法确定缺陷是否消失：判据返回 125 时保持 UNKNOWN
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.5 --run-cmd 'exit 125' 2>&1)
+  assert_contains "$OUT" "v1.0=UNKNOWN" "判据 125：版本为 UNKNOWN"
+  assert_contains "$OUT" "ATTRIBUTION_STATUS=NO_VERIFIED_GOOD" "判据 125：没有 VERIFIED_GOOD"
+  if printf '%s\n' "$OUT" | grep -qx 'FIX_VERSION='; then
+    ok "判据 125：不输出 FIX_VERSION"
+  else
+    bad "判据 125：输出了 FIX_VERSION"
+  fi
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
+# ============================================================================
+# 场景 51：多路径自动判据各自使用独立基线（不能跨文件比较）
+# ============================================================================
+if scenario "auto_criterion_multipath_independent"; then
+  REPO=$(new_repo automulti)
+  cd "$REPO" || exit 1
+  printf 'int a(void){ return BUG_A; }\n' > src/a.c
+  printf 'int b(void){ return BUG_B; }\n' > src/b.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int a(void){ log_debug("a"); return BUG_A; }\n' > src/a.c
+  git commit -qam "a changed only" >/dev/null; git tag v1.1
+  printf 'int a(void){ return 0; }\n' > src/a.c
+  git commit -qam "a fixed" >/dev/null; git tag v1.2
+  printf 'int b(void){ return 0; }\n' > src/b.c
+  git commit -qam "b fixed" >/dev/null; git tag v1.3
+  git mv src/b.c src/c.c
+  git commit -qm "rename b.c" >/dev/null; git tag v1.4
+
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.4 --path src/a.c --path src/b.c 2>&1)
+  assert_contains "$OUT" "src/a.c=CHANGED; src/b.c=UNCHANGED" "a.c 变化、b.c 未变分别判定（独立基线）"
+  assert_contains "$OUT" "src/a.c=CHANGED; src/b.c=CHANGED" "两个路径都变化时分别报告 CHANGED"
+  assert_contains "$OUT" "src/a.c=UNCHANGED; src/b.c=UNCHANGED" "v1.0 两路径均未变化"
+  assert_contains "$OUT" "AUTO_TABLE=v1.0=UNCHANGED,v1.1=CHANGED,v1.2=CHANGED,v1.3=CHANGED,v1.4=UNKNOWN," \
+    "任一路径不可读时自动比较汇总为 UNKNOWN"
+  assert_contains "$OUT" "src/b.c=UNKNOWN" "重命名路径明确标为 UNKNOWN"
+  assert_not_contains "$OUT" "FIX_VERSION=v1.3" "多路径自动比较不输出修复版本"
+
+  # 每个路径独立行范围：仅比较第 1 行时，第 2 行改动不应显示 CHANGED
+  REPO2=$(new_repo autorange)
+  cd "$REPO2" || exit 1
+  printf 'int a(void)\n{ return 1; }\n' > src/a.c
+  printf 'int b(void)\n{ return 2; }\n' > src/b.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int a(void)\n{ return 0; }\n' > src/a.c
+  printf 'int b(void)\n{ return 0; }\n' > src/b.c
+  git commit -qam v2 >/dev/null; git tag v1.1
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.1 --path src/a.c --path src/b.c \
+        --range-path src/a.c=1,1 --range-path src/b.c=1,1 2>&1)
+  assert_contains "$OUT" "AUTO_TABLE=v1.0=UNCHANGED,v1.1=UNCHANGED," "--range-path 对每个路径独立生效"
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.1 --path src/a.c --path src/b.c 2>&1)
+  assert_contains "$OUT" "AUTO_TABLE=v1.0=UNCHANGED,v1.1=CHANGED," "未限范围时检测到文件变化"
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
+# ============================================================================
+# 场景 52：--missing 与路径绑定语义
+# ============================================================================
+if scenario "missing_path_binding"; then
+  REPO=$(new_repo missingbind)
+  cd "$REPO" || exit 1
+  printf 'int a(void){return 1;}\n' > src/a.c
+  printf '#define BASE 1\n' > include/foo.h
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int a(void){ GA; return 1; }\n' > src/a.c
+  git commit -qam "add GA in a.c" >/dev/null; git tag v1.1
+  printf '#define BASE 1\n#define FOO_MACRO 1\n' > include/foo.h
+  git commit -qam "add FOO_MACRO in foo.h" >/dev/null; git tag v1.2
+
+  # 旧全局 --missing：只要求任一候选路径出现，不能要求 a.c 也出现 FOO_MACRO
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.2 --path src/a.c --path include/foo.h \
+        --missing FOO_MACRO 2>&1)
+  assert_contains "$OUT" "v1.1=VERIFIED_BAD" "全局 --missing：未出现时判 BAD"
+  assert_contains "$OUT" "v1.2=VERIFIED_GOOD" "全局 --missing：任一候选路径出现即满足"
+  assert_contains "$OUT" "FIX_VERSION=v1.2" "全局 --missing 不再误要求所有路径都出现"
+
+  # 不同路径分别绑定不同 missing，AND 汇总
+  OUT=$(bash "$S/version_bisect.sh" "$REPO" v1.0 v1.2 --path src/a.c --path include/foo.h \
+        --missing-path src/a.c=GA --missing-path include/foo.h=FOO_MACRO 2>&1)
+  assert_contains "$OUT" "v1.1=VERIFIED_BAD" "绑定多路径 missing：只满足一个仍为 BAD"
+  assert_contains "$OUT" "include/foo.h 尚缺 'FOO_MACRO'" "BAD 原因指出缺失判据与路径"
+  assert_contains "$OUT" "v1.2=VERIFIED_GOOD" "绑定多路径 missing：全部满足才 GOOD"
+  assert_contains "$OUT" "FIX_VERSION=v1.2" "绑定多路径 missing 定位修复版本"
+
+  # 同一 missing 只应在指定路径检查（另一个文件里有也不算满足）
+  REPO2=$(new_repo missingonly)
+  cd "$REPO2" || exit 1
+  printf 'int a(void){return 1;}\n' > src/a.c
+  printf '#define BASE 1\n' > include/foo.h
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int a(void){ FOO_MACRO; return 1; }\n' > src/a.c
+  git commit -qam "FOO in a.c only" >/dev/null; git tag v1.1
+  printf '#define BASE 1\n#define FOO_MACRO 1\n' > include/foo.h
+  git commit -qam "FOO in foo.h only" >/dev/null; git tag v1.2
+  printf '#define BASE 1\n#define FOO_MACRO 1\n#define BAR 1\n' > include/foo.h
+  git commit -qam "add BAR in foo.h" >/dev/null; git tag v1.3
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.3 --path src/a.c \
+        --missing-path include/foo.h=FOO_MACRO --missing-path include/foo.h=BAR 2>&1)
+  assert_contains "$OUT" "v1.1=VERIFIED_BAD" "绑定 missing 只检查指定路径（a.c 中的 FOO 不满足 foo.h 判据）"
+  assert_contains "$OUT" "v1.2=VERIFIED_BAD" "同一路径多个 missing 按 AND 语义（缺 BAR 仍 BAD）"
+  assert_contains "$OUT" "v1.3=VERIFIED_GOOD" "同一路径多个 missing 全部满足才 GOOD"
+  assert_contains "$OUT" "FIX_VERSION=v1.3" "绑定多个 missing 定位修复版本"
+
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.2 --path src/a.c \
+        --missing-path include/foo.h=FOO_MACRO --missing-path include/foo.h=BAR 2>&1)
+  if printf '%s\n' "$OUT" | grep -qx 'FIX_VERSION='; then
+    ok "缺少绑定路径判据时不输出 FIX_VERSION"
+  else
+    bad "缺少绑定路径判据时输出了 FIX_VERSION"
+  fi
+
+  # 判据在坏版本的指定路径中已存在/不存在 → 无效判据报错
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.2 --path include/foo.h \
+        --missing-path include/foo.h=BASE 2>&1); RC=$?
+  [ "$RC" -ne 0 ] && ok "绑定 missing 内容在坏版本已存在时报错" || bad "无效绑定 missing 被静默接受"
+  assert_contains "$OUT" "已存在" "无效绑定 missing 说明原因"
+  OUT=$(bash "$S/version_bisect.sh" "$REPO2" v1.0 v1.2 --path include/foo.h \
+        --contains-path include/foo.h=FOO_MACRO 2>&1); RC=$?
+  [ "$RC" -ne 0 ] && ok "绑定 contains 内容在坏版本不存在时报错" || bad "无效绑定 contains 被静默接受"
+
+  # 部分 GOOD / 部分 UNKNOWN：绑定路径被重命名后不能把仅满足的判据当成全部 GOOD
+  REPO3=$(new_repo missingunk)
+  cd "$REPO3" || exit 1
+  printf 'int a(void){ BUG_A; }\n' > src/a.c
+  printf '#define BASE 1\n' > include/foo.h
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  git mv src/a.c src/c.c
+  printf '#define BASE 1\n#define FIXED 1\n' > include/foo.h
+  git commit -qam "rename a.c and add FIXED" >/dev/null; git tag v1.1
+  OUT=$(bash "$S/version_bisect.sh" "$REPO3" v1.0 v1.1 --path src/a.c --path include/foo.h \
+        --contains-path src/a.c=BUG_A --missing-path include/foo.h=FIXED 2>&1)
+  assert_contains "$OUT" "v1.0=VERIFIED_BAD" "边界场景：坏版本判 BAD"
+  assert_contains "$OUT" "v1.1=UNKNOWN" "部分 GOOD + 部分路径不可读 → UNKNOWN"
+  assert_not_contains "$OUT" "FIX_VERSION=v1.1" "部分 UNKNOWN 时不输出 FIX_VERSION"
+
+  # 多个路径分别绑定不同 --contains-path / --sym-path（pytest 不同缺陷条件）
+  REPO4=$(new_repo containsbind)
+  cd "$REPO4" || exit 1
+  printf 'int a(void){ BUG_A; }\n' > src/a.c
+  printf '#define BUG_H 1\n' > include/foo.h
+  printf 'int b(void){ OK_B; }\n' > src/b.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int a(void){ return 0; }\n' > src/a.c
+  git commit -qam "fix a.c" >/dev/null; git tag v1.1
+  printf '#define OK_H 1\n' > include/foo.h
+  git commit -qam "fix foo.h" >/dev/null; git tag v1.2
+  OUT=$(bash "$S/version_bisect.sh" "$REPO4" v1.0 v1.2 \
+        --contains-path src/a.c=BUG_A --contains-path include/foo.h=BUG_H 2>&1)
+  assert_contains "$OUT" "v1.0=VERIFIED_BAD" "contains-path 多路径：坏版本为 BAD"
+  assert_contains "$OUT" "v1.1=VERIFIED_BAD" "contains-path 多路径：仅一个路径满足仍为 BAD"
+  assert_contains "$OUT" "v1.2=VERIFIED_GOOD" "contains-path 多路径：全部满足才 GOOD"
+  assert_contains "$OUT" "FIX_VERSION=v1.2" "contains-path 多路径定位修复版本"
+  OUT=$(bash "$S/version_bisect.sh" "$REPO4" v1.0 v1.2 \
+        --sym-path src/a.c=BUG_A --sym-path include/foo.h=BUG_H 2>&1)
+  assert_contains "$OUT" "v1.1=VERIFIED_BAD" "sym-path 多路径：仅一个符号消失仍为 BAD"
+  assert_contains "$OUT" "FIX_VERSION=v1.2" "sym-path 多路径定位修复版本"
+  OUT=$(bash "$S/version_bisect.sh" "$REPO4" v1.0 v1.2 \
+        --contains-path src/a.c=BUG_A --run-cmd 'true' 2>&1); RC=$?
+  [ "$RC" -ne 0 ] && ok "路径绑定判据与 --run-cmd 混用报错" || bad "路径绑定判据与 --run-cmd 混用被接受"
+  assert_contains "$OUT" "不能与" "混用报错说明原因"
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
+# ============================================================================
+# 场景 53：merge commit 反向验证的 mainline 处理
+# ============================================================================
+if scenario "merge_revert_mainline"; then
+  REPO=$(new_repo mergerevert)
+  cd "$REPO" || exit 1
+  printf 'int f(void){ BUG_MARKER; }\n' > src/a.c
+  printf 'int b(void){ return 1; }\n' > src/b.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  git checkout -q -b topic
+  printf 'int f(void){ FIXED_MARKER; }\n' > src/a.c
+  git commit -qam "fix on topic" >/dev/null; TOPIC_FIX=$(git rev-parse HEAD)
+  git checkout -q main
+  git merge -q --no-ff topic -m "Merge topic" >/dev/null; MC=$(git rev-parse HEAD); git tag v2.0
+
+  OUT=$(bash "$S/verify.sh" "$REPO" "$MC" --A v1.0 --B v2.0 --path src/a.c \
+        --sym BUG_MARKER --run-cmd 'grep -q BUG_MARKER src/a.c' 2>&1)
+  assert_contains "$OUT" "2 个父提交" "识别双父 merge commit"
+  assert_contains "$OUT" "revert 使用 -m 1" "merge commit 默认使用 mainline 1"
+  assert_contains "$OUT" "C=pass" "merge commit 方法 C 反向验证通过"
+  WT_N=$(git -C "$REPO" worktree list | wc -l | tr -d ' ')
+  [ "$WT_N" = "1" ] && ok "merge 验证结束无残留 worktree" || bad "merge 验证残留 ${WT_N} 个 worktree"
+
+  OUT=$(bash "$S/verify.sh" "$REPO" "$MC" --A v1.0 --B v2.0 --path src/a.c \
+        --sym BUG_MARKER --mainline 1 --no-run 2>&1)
+  assert_contains "$OUT" "C=pass" "显式 --mainline 1 反向验证通过"
+
+  OUT=$(bash "$S/verify.sh" "$REPO" "$MC" --A v1.0 --B v2.0 --path src/a.c \
+        --sym BUG_MARKER --mainline 9 --no-run 2>&1)
+  assert_contains "$OUT" "C=inconclusive(mainline 9 超出父提交数 2)" "越界 mainline 判为 inconclusive"
+  assert_not_contains "$OUT" "C=pass" "越界 mainline 不报告验证通过"
+
+  OUT=$(bash "$S/verify.sh" "$REPO" "$TOPIC_FIX" --A v1.0 --B v2.0 --path src/a.c \
+        --mainline 1 --no-run 2>&1); RC=$?
+  [ "$RC" -ne 0 ] && ok "普通提交显式 --mainline 报错" || bad "普通提交接受 --mainline"
+
+  # revert 冲突：不能把冲突解释为“候选不是修复”
+  printf 'int f(void){ FIXED_MARKER_2; }\n' > src/a.c
+  git commit -qam "later conflicting edit" >/dev/null; git tag v2.1
+  OUT=$(bash "$S/verify.sh" "$REPO" "$MC" --A v1.0 --B v2.1 --path src/a.c \
+        --sym BUG_MARKER --no-run 2>&1)
+  assert_contains "$OUT" "revert 未能干净应用" "merge revert 冲突被如实报告"
+  assert_contains "$OUT" "C=inconclusive(revert 未干净应用)" "revert 冲突判为 inconclusive"
+  assert_not_contains "$OUT" "C=pass" "revert 冲突不报告通过"
+
+  # 候选不是修复版本的祖先：方法 C 不得声称通过
+  OUT=$(bash "$S/verify.sh" "$REPO" "$TOPIC_FIX" --A v1.0 --B v1.0 --path src/a.c \
+        --sym BUG_MARKER --no-run 2>&1)
+  assert_contains "$OUT" "C=n/a(候选非修复版本祖先)" "非祖先候选的方法 C 为 n/a"
+  assert_not_contains "$OUT" "C=pass" "非祖先候选不报告反向验证通过"
+
+  # 多父 merge（octopus，3 个父提交）
+  REPO2=$(new_repo mergeoct)
+  cd "$REPO2" || exit 1
+  printf 'int f(void){ BUG_MARKER; }\n' > src/a.c
+  printf 'int b(void){ return 1; }\n' > src/b.c
+  printf 'int c(void){ return 1; }\n' > src/c.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  git checkout -q -b t1
+  printf 'int f(void){ FIXED_MARKER; }\n' > src/a.c
+  git commit -qam "fix a on t1" >/dev/null
+  git checkout -q main
+  git checkout -q -b t2
+  printf 'int b(void){ return 2; }\n' > src/b.c
+  git commit -qam "change b on t2" >/dev/null
+  git checkout -q main
+  git merge -q --no-ff -m "octopus merge t1 t2" t1 t2 >/dev/null
+  MC3=$(git rev-parse HEAD); git tag v2.0
+  PCR=$(git rev-list --parents -n 1 "$MC3" | awk '{print NF-1}')
+  [ "$PCR" = "3" ] && ok "fixture 生成 3 父 merge commit" || info "octopus merge 父提交数=${PCR}"
+  OUT=$(bash "$S/verify.sh" "$REPO2" "$MC3" --A v1.0 --B v2.0 --path src/a.c \
+        --sym BUG_MARKER --mainline 1 --no-run 2>&1)
+  assert_contains "$OUT" "3 个父提交" "识别多父 merge commit"
+  assert_contains "$OUT" "revert 使用 -m 1" "多父 merge 使用指定 mainline"
+  assert_contains "$OUT" "C=pass" "多父 merge 反向验证可执行"
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
+# ============================================================================
+# 场景 54：timeout 实际经过时间、naive sleep 回退、SIGTERM 清理
+# ============================================================================
+if scenario "timeout_elapsed_and_signal"; then
+  td=$(mktemp -d)
+  # shellcheck disable=SC1091
+  . "$S/lib.sh"
+
+  rc=0
+  t0=$(date +%s)
+  DR_SLEEP_FRACTIONAL=no
+  dr_exec_with_timeout "$td" 'sleep 300' 2 >/dev/null 2>&1 || rc=$?
+  t1=$(date +%s)
+  elapsed=$((t1 - t0))
+  # shellcheck disable=SC2034  # lib.sh 的 dr_sleep_tick 读取
+  DR_SLEEP_FRACTIONAL=auto
+  [ "$rc" = "124" ] && ok "小数 sleep 不可用：超时仍返回 124" || bad "回退超时返回码错误（rc=${rc}）"
+  [ "$DR_EXEC_STATUS" = "timeout" ] && ok "小数 sleep 不可用：状态标记 timeout" \
+    || bad "小数 sleep 不可用：状态不是 timeout"
+  [ "$elapsed" -ge 2 ] && ok "回退模式实际等待不少于 --timeout（${elapsed}s）" \
+    || bad "回退模式过早超时（${elapsed}s < 2s）"
+  [ "$elapsed" -le 6 ] && ok "回退模式超时接近设定值而非 5 倍（${elapsed}s，limit=2）" \
+    || bad "回退模式超时偏差过大（${elapsed}s，limit=2；旧实现为 10s）"
+
+  # 直接验证正常返回码：0/1/125/42 必须原样透传
+  for code in 0 1 125 42; do
+    rc=0
+    dr_exec_with_timeout "$td" "exit ${code}" 5 >/dev/null 2>&1 || rc=$?
+    [ "$rc" = "$code" ] && ok "dr_exec_with_timeout 透传退出码 ${code}" \
+      || bad "退出码 ${code} 透传失败（得到 ${rc}）"
+  done
+
+  # SIGTERM 中断：终止判据进程组并清理临时 worktree
+  REPO=$(new_repo sigclean)
+  cd "$REPO" || exit 1
+  printf 'int f(void){ BUG_MARKER; }\n' > src/a.c
+  git add -A >/dev/null; git commit -qm v1 >/dev/null; git tag v1.0
+  printf 'int f(void){ FIXED_MARKER; }\n' > src/a.c
+  git commit -qam v2 >/dev/null; git tag v1.1
+  PIDFILE="$WORKROOT/sig_child.pid"
+  rm -f "$PIDFILE"
+  bash "$S/version_bisect.sh" "$REPO" v1.0 v1.1 \
+    --run-cmd "echo \$\$ > '$PIDFILE'; sleep 300" --timeout 60 \
+    > "$WORKROOT/sig_vb.out" 2>&1 &
+  BGPID=$!
+  _i=0
+  while [ "$_i" -lt 100 ] && [ ! -s "$PIDFILE" ]; do
+    sleep 0.1; _i=$((_i + 1))
+  done
+  if [ -s "$PIDFILE" ]; then
+    ok "信号测试：判据子进程已启动"
+    CHILD_PID=$(tr -dc '0-9' < "$PIDFILE")
+    kill -TERM "$BGPID" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt 50 ] && kill -0 "$BGPID" 2>/dev/null; do
+      sleep 0.1; _i=$((_i + 1))
+    done
+    if kill -0 "$BGPID" 2>/dev/null; then
+      bad "SIGTERM 后 version_bisect 仍未退出"
+      kill -KILL "$BGPID" 2>/dev/null || true
+    else
+      ok "SIGTERM 后 version_bisect 退出"
+    fi
+    wait "$BGPID" 2>/dev/null || true
+    sleep 0.5
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+      bad "SIGTERM 后判据子进程仍存活（${CHILD_PID}）"
+      kill -KILL "$CHILD_PID" 2>/dev/null || true
+    else
+      ok "SIGTERM 后判据进程组已清理"
+    fi
+  else
+    bad "信号测试：判据子进程未启动"
+    kill -KILL "$BGPID" 2>/dev/null || true
+    wait "$BGPID" 2>/dev/null || true
+  fi
+  WT_N=$(git -C "$REPO" worktree list | wc -l | tr -d ' ')
+  [ "$WT_N" = "1" ] && ok "SIGTERM 后不残留 worktree" || bad "SIGTERM 后残留 ${WT_N} 个 worktree"
+  # 信号处理器必须同时覆盖 INT 与 TERM（自动化 TERM 行为已测，INT 在部分平台后台进程不可送达）
+  grep -q "trap 'cleanup_version_tmp; exit 130' INT TERM" "$S/version_bisect.sh" \
+    && ok "version_bisect trap 同时覆盖 INT 与 TERM" || bad "version_bisect trap 未覆盖 INT/TERM"
+  grep -q "trap 'wt_cleanup; exit 130' INT TERM" "$S/verify.sh" \
+    && ok "verify trap 同时覆盖 INT 与 TERM" || bad "verify trap 未覆盖 INT/TERM"
+  rm -rf "$td" 2>/dev/null || true
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
+# ============================================================================
+# 场景 55：CI workflow 契约 + 文档/版本/安全/Bash 契约
+# ============================================================================
+if scenario "ci_and_doc_contracts"; then
+  CI="$ROOT/.github/workflows/ci.yml"
+  [ -f "$CI" ] && ok "CI workflow 存在" || bad "CI workflow 缺失"
+
+  # 用纯 awk 提取 node-cli job（不依赖 PyYAML），Windows 上必须显式使用 bash
+  NODE_CLI_BLOCK=$(awk '/^  node-cli:/{f=1} f && /^  [a-zA-Z0-9_-]+:/ && !/^  node-cli:/{exit} f{print}' "$CI")
+  assert_contains "$NODE_CLI_BLOCK" "os: [ubuntu-latest, macos-latest, windows-latest]" \
+    "node-cli job 覆盖三平台"
+  assert_contains "$NODE_CLI_BLOCK" "shell: bash" "node-cli job 显式使用 bash（Windows 默认是 pwsh）"
+  assert_contains "$NODE_CLI_BLOCK" "node bin/cli.js uninstall" "node-cli job 覆盖卸载契约"
+  ENGINES_BLOCK=$(awk '/^  engines:/{f=1} f && /^  [a-zA-Z0-9_-]+:/ && !/^  engines:/{exit} f{print}' "$CI")
+  assert_contains "$ENGINES_BLOCK" "node-version: '16.7.0'" "engines job 覆盖最低 Node 版本"
+  assert_contains "$ENGINES_BLOCK" "node --check bin/cli.js" "engines job 校验 CLI 语法"
+  # YAML 1.1 解析器会把未加引号的 on 当布尔值；quoted "on" 对所有解析器都稳定
+  grep -q '^"on":' "$CI" && ok "CI workflow 的 on 键加引号避免 YAML 1.1 歧义" \
+    || bad "CI workflow 的 on 键未加引号"
+
+  # 版本号：以实际 package.json 为基准，plugin / README / install.ps1 全部一致
+  PKGV=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$ROOT/package.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  PLGV=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$ROOT/.claude-plugin/plugin.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  [ "$PKGV" = "$PLGV" ] && ok "package.json 与 plugin.json 版本一致（${PKGV}）" \
+    || bad "版本不一致：package=${PKGV} plugin=${PLGV}"
+  grep -q "version-${PKGV}-blue" "$ROOT/README.md" && ok "README 版本徽章一致" \
+    || bad "README 版本徽章不一致"
+  grep -q "version-${PKGV}-blue" "$ROOT/README_EN.md" && ok "README_EN 版本徽章一致" \
+    || bad "README_EN 版本徽章不一致"
+  INSTV=$(grep -oE "version[[:space:]]*=[[:space:]]*'[^']+'" "$ROOT/install.ps1" | head -1 | sed "s/.*'\\(.*\\)'/\\1/")
+  [ "$INSTV" = "$PKGV" ] && ok "install.ps1 安装元数据版本一致（${INSTV}）" \
+    || bad "install.ps1 元数据版本不一致（${INSTV} vs ${PKGV}）"
+
+  # 文档里的测试数量不能漂移
+  NSCE=$(grep -c '^if scenario "' "$ROOT/test/run-tests.sh")
+  RSCE=$(grep -oE '[0-9]+ 个场景' "$ROOT/CHANGELOG.md" | head -1 | grep -oE '^[0-9]+')
+  [ "$RSCE" = "$NSCE" ] && ok "CHANGELOG 场景数与实际一致（${NSCE}）" \
+    || bad "CHANGELOG 场景数 ${RSCE} != 实际 ${NSCE}"
+  BASE_N=$(tr -d ' \t\r\n' < "$ROOT/test/assertion-count.txt")
+  grep -q "${BASE_N} 项断言" "$ROOT/CHANGELOG.md" \
+    && ok "CHANGELOG 断言数与 assertion-count 基准一致（${BASE_N}）" \
+    || bad "CHANGELOG 断言数与基准 ${BASE_N} 不一致"
+
+  # Bash 最低版本表述：不能在任何脚本/主要文档里声称 bash 4+
+  if grep -rnE 'bash 4\+|Bash 4\+|bash4\+|Bash >= ?4' "$ROOT/scripts" "$ROOT/bin" \
+       "$ROOT/SKILL.md" "$ROOT/README.md" "$ROOT/README_EN.md" "$ROOT/references" 2>/dev/null \
+       | grep -v '不使用 Bash 4' | grep -q .; then
+    bad "仍有 bash 4+ 最低版本声明"
+  else
+    ok "脚本与文档不再声明 bash 4+ 最低版本"
+  fi
+  grep -q 'bash 3.2' "$ROOT/scripts/lib.sh" && ok "lib.sh 标注 bash 3.2+ 兼容" \
+    || bad "lib.sh 未标注 bash 3.2+ 兼容"
+
+  # 安全边界：不得再出现绝对化零网络/零外发表述；必须有非系统级隔离说明
+  if grep -rnE '强制不联网|确保整个取证过程零外发|强制零网络|禁用一切网络访问' \
+       "$ROOT/scripts" "$ROOT/README.md" "$ROOT/README_EN.md" "$ROOT/SECURITY.md" \
+       "$ROOT/SKILL.md" "$ROOT/references" 2>/dev/null | grep -q .; then
+    bad "仍有夸大的离线/零网络表述"
+  else
+    ok "未发现夸大的零网络/零外发表述"
+  fi
+  assert_contains "$(cat "$ROOT/scripts/acquire.sh")" "不是操作系统级网络隔离" "acquire.sh 注明不是系统级隔离"
+  assert_contains "$(cat "$ROOT/SECURITY.md")" "--run-cmd" "SECURITY 说明 --run-cmd 边界"
+  assert_contains "$(cat "$ROOT/SECURITY.md")" "不是安全沙箱" "SECURITY 说明 worktree 不是沙箱"
+
+  # Skill 输入契约：出错代码路径不是必需，且有缺失时的发现路径
+  SKILL_TEXT=$(cat "$ROOT/SKILL.md")
+  assert_contains "$SKILL_TEXT" "出错代码路径 | 建议（非必需）" "SKILL 将出错代码路径标为建议"
+  assert_contains "$SKILL_TEXT" "pickaxe" "SKILL 说明无路径时用符号搜索/pickaxe 定位"
+  assert_contains "$SKILL_TEXT" "HEURISTIC_ONLY" "SKILL 说明自动判据的 HEURISTIC_ONLY 状态"
+  assert_contains "$SKILL_TEXT" "--missing-path" "SKILL 说明路径绑定判据"
+  assert_contains "$(cat "$ROOT/README.md")" "| 问题代码路径 | 建议 |" "README 将代码路径标为建议"
+  assert_contains "$(cat "$ROOT/README_EN.md")" "| Offending code path | recommended |" "README_EN 将代码路径标为建议"
+  cd "$ROOT" || exit 1
+mark_done
+fi
+
 
 # ============================================================================
 # 断言数基准校验（必须在所有场景跑完之后）

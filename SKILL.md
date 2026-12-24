@@ -1,13 +1,13 @@
 ---
 name: defect-resolution
-description: "从 Git 历史取证，确认某个缺陷在哪个发布版本、哪次提交被修复，并解释该提交为何能消除缺陷；支持开源仓库与本地私有仓库。Find which release and which commit fixed a given error, and why that commit eliminates it. Use when the user supplies an error log / stack trace / compile error plus the offending code path and asks which version or commit fixed it — 触发词：缺陷归因、这个 bug 在哪个版本修好的、哪个版本修复了这个报错、定位修复的 commit、是哪个 commit 修好了、找到引入/修复 bug 的提交、这个报错是哪个提交解决的、输出分析报告、explain what fixed this error、find the fix commit、upstream fix attribution、root-cause commit hunting、本地代码/私有仓库的 bug 归因。Do NOT use for: 编写新修复、纯 blame 作者归属提问、常规 git 操作、代码评审、与具体报错无关的历史考古。"
+description: "从 Git 历史取证，确认某个缺陷在哪个发布版本、哪次提交被修复，并解释该提交为何能消除缺陷；支持开源仓库与本地私有仓库。Find which release and which commit fixed a given error, and why that commit eliminates it. Use when the user supplies an error log / stack trace / compile error (optionally with the offending code path) and asks which version or commit fixed it — 触发词：缺陷归因、这个 bug 在哪个版本修好的、哪个版本修复了这个报错、定位修复的 commit、是哪个 commit 修好了、找到引入/修复 bug 的提交、这个报错是哪个提交解决的、输出分析报告、explain what fixed this error、find the fix commit、upstream fix attribution、root-cause commit hunting、本地代码/私有仓库的 bug 归因。Do NOT use for: 编写新修复、纯 blame 作者归属提问、常规 git 操作、代码评审、与具体报错无关的历史考古。"
 ---
 
 # Defect Resolution
 
 从 Git 历史确认一个具体缺陷首次被修复的发布版本与 commit，并用代码证据解释该提交为什么消除了缺陷。
 
-适用：用户给出报错信息与出错代码路径，询问“哪个版本 / 哪个 commit 修好的”或“这个报错为什么消失了”。
+适用：用户给出报错信息（最好附带出错代码路径，但不是必需），询问“哪个版本 / 哪个 commit 修好的”或“这个报错为什么消失了”。
 不适用：编写新修复、纯 blame 作者提问、常规 Git 操作、代码评审。若修复 commit 已知且只需解释代码，按快速模式直接阅读 diff 即可。
 
 ## 输入契约
@@ -15,7 +15,7 @@ description: "从 Git 历史取证，确认某个缺陷在哪个发布版本、�
 | 输入 | 必需 | 形态 | 缺失时 |
 |---|---|---|---|
 | 报错信息 | 是 | 日志 / 堆栈 / 编译错误 | — |
-| 出错代码路径 | 是 | `文件[:函数][:行范围]` | — |
+| 出错代码路径 | 建议（非必需） | `文件[:函数][:行范围]` | 从日志/堆栈抽符号与路径线索，再用符号搜索、全仓 pickaxe、blame 与跨路径扩散定位；仍无法定位时说明证据不足并降级输出（仍可给出 commit/版本线索或 UNKNOWN） |
 | 仓库 | 是 | 本地目录或 URL（需用户授权才会 clone） | — |
 | 问题版本 | 建议 | tag / branch / commit | 取修复 commit 的父提交 |
 | 修复版本 | 建议 | tag / branch / commit | 省略或写 `-`：按仓库最新代码逐版本判定 |
@@ -44,11 +44,11 @@ description: "从 Git 历史取证，确认某个缺陷在哪个发布版本、�
 |---|---|---|---|
 | `acquire.sh` | 0 | 本地仓库检查 / 远程 blobless clone | `--dest` `--checkout` `--full` `--offline` |
 | `anchor.sh` | 1 | 锚点卡、候选计数、版本序列 | `--path` `--limit`；修复版本可用 `-` 降级 |
-| `version_bisect.sh` | 1.5 | 逐发布版本判定首次修复版本 | `--path` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
+| `version_bisect.sh` | 1.5 | 逐发布版本判定首次修复版本 | `--path` `--range-path` `--contains` `--contains-path` `--sym` `--sym-path` `--missing` `--missing-path` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
 | `extract_symbols.py` | 2 | 从报错文本抽取符号与关键词（Python 可选） | `--kind syms\|greps\|paths` |
 | `collect.sh` | 2 | 六通道候选发现与证据表 | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` `--no-G` `--min-weight` |
 | `inspect.sh` | 3 | 单候选语义卡片与版本归属 | `--path` `--sym` `--symfile` `--range` `--fixed` `--error-file` |
-| `verify.sh` | 4 | 父提交对比、反向验证、真实 bisect | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` `--no-run` |
+| `verify.sh` | 4 | 父提交对比、反向验证、真实 bisect | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--mainline` `--keep` `--no-run` |
 | `report.sh` | 6 | 最新版仍未修复时的 issue 草稿 / 修改建议；`--report` 输出报告骨架 | `--report` `--issue-ref` `--fixed-ref` `--candidate` `--path` `--range` `--error-file` `--verify-file` |
 
 ## 工作流
@@ -67,15 +67,27 @@ description: "从 Git 历史取证，确认某个缺陷在哪个发布版本、�
 
 候选超过 2000 个或大部分提交与该路径无关时，先收窄：限定路径、`--no-merges` 对比（merge 可能带入修复）、按 message 关键词过滤。
 
+若用户未给出错路径：先从报错日志/堆栈提取文件名、函数名、宏、符号与错误文本，再执行符号搜索、`collect.sh --wide` 全仓 pickaxe、跨路径扩散和 blame；不要因为缺少路径直接拒绝取证。无法定位到可信路径时，明确说明证据不足，只给出可验证的线索或 UNKNOWN。
+
 ### 阶段 1.5：版本维度判定
 
 ```bash
 $S/version_bisect.sh <repo> <坏版本> [<好版本>|-] \
-  --path <file> [--range S,E] \
-  --contains '<报错现场文本>' | --sym '<符号>' | --missing '<修复后出现的内容>' | --run-cmd '<命令>'
+  --path <file> [--path <file2> ...] [--range S,E] \
+  --contains '<报错现场文本>' | --sym '<符号>' | --missing '<修复后出现的内容>' \
+  [--contains-path <file>=<文本>] [--sym-path <file>=<符号>] [--missing-path <file>=<内容>] \
+  --run-cmd '<命令>'
 ```
 
-判据语义：`--contains` / `--sym` 的内容在坏版本必须存在，消失即修复；`--missing` 的内容在坏版本必须不存在，出现即修复；`--run-cmd` 与静态判据互斥。多个路径全部检查（任一路径仍有缺陷即 BAD）；静态判据为 AND；文件被删除、重命名或无法读取时为 UNKNOWN。
+判据语义：
+
+- 全局 `--contains` / `--sym`：坏版本中任一候选路径存在该内容才有效；后续任一候选路径仍含它即 BAD，全部不含且路径可读才满足。
+- 全局 `--missing`：坏版本中所有候选路径都不含它才有效；后续任一候选路径出现它即满足（不是要求每个路径都出现），全部路径均不含且可读才 BAD。
+- 路径绑定 `--contains-path PATH=TEXT` / `--sym-path PATH=SYM` / `--missing-path PATH=TEXT`：只检查指定路径；多路径不同文件使用不同判据时使用绑定形式。`--range-path PATH=S,E` 为自动比较指定路径单独行范围。
+- 多个判据之间为 AND；任一路径/判据明确不满足即 BAD，否则有路径不可读或无法确认即 UNKNOWN，全部满足才 GOOD。文件被删除、重命名或无法读取时为 UNKNOWN，不视为修复。
+- `--run-cmd` 与静态判据互斥。
+
+自动判据（只给 `--path`，未给任何显式判据）：每个路径独立提取坏版本基线并比较是否 `UNCHANGED` / `CHANGED`。代码变化不能证明缺陷消失，因此自动判据只用于候选筛查与变化检测，逐版本状态保持 `UNKNOWN`，输出 `AUTO_CRITERION=HEURISTIC_ONLY`、`AUTO_TABLE=...`、`AUTO_EARLIEST_CHANGED=...`，`ATTRIBUTION_STATUS=HEURISTIC_ONLY`，**不输出 `FIX_VERSION`**。要确认修复版本，必须提供 `--contains` / `--sym` / `--missing`（可绑定路径）或 `--run-cmd`。
 
 `--run-cmd` 退出码约定（`verify.sh` 相同）：
 
@@ -111,6 +123,7 @@ UNKNOWN_GAP=v1.1.0
 | `NO_VERIFIED_GOOD` | 序列中没有 VERIFIED_GOOD |
 | `REGRESSION` | GOOD 之后又出现 VERIFIED_BAD，状态不单调 |
 | `MULTIPLE_RELEASE_LINES` | 多条发布线均有结果，逐线查看 `LINE_i_*` 字段 |
+| `HEURISTIC_ONLY` | 只有自动代码比较（UNCHANGED/CHANGED），没有可证明缺陷状态的判据；`FIX_VERSION` 为空 |
 
 修复版本省略或为 `-` 时，脚本按 HEAD 判定最新代码，输出 `LATEST_STATUS=BAD|GOOD|UNKNOWN` 与 `LATEST_COMMIT`。最新代码仍为 BAD 时会调用 `report.sh` 生成下一步草稿；先向用户说明结论。
 

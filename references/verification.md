@@ -30,6 +30,8 @@
 
 判据命令可能等待网络或 stdin、运行不结束的测试、启动后台进程。`--timeout <秒>`（默认 300，或用环境变量 `DR_CRITERION_TIMEOUT`）设置截止时间；超时后向整个进程组发送 TERM 再发送 KILL，防止子进程树成为孤儿。
 
+截止时间按实际经过时间计算，不按固定轮询次数计算：即使平台不支持小数 `sleep`、退化为每秒轮询，`--timeout 60` 仍在约 60 秒量级触发，而不是变成 300 秒。进程组无法终止时降级为终止组长并输出诊断；正常完成的命令不会被补发信号。
+
 超时结果记为 UNKNOWN。`verify.sh` 方法 A 在所有提交都被跳过时判为 `inconclusive`，因为 git 的 `The first 'bad' commit could be any of:` 同样包含 `first 'bad' commit` 字样，不能据此宣称通过。
 
 ## 判据设计
@@ -82,9 +84,12 @@ merge 提交用 `show -m --first-parent` 展开；若修复在第二父侧分支
 
 ## 方法 C：反向验证
 
-在修复版本的临时 worktree 中执行 `git revert --no-commit <cand>`，检查 revert 是否干净，以及触发条件是否重建。判据命令沿用三态：退出 0 表示触发条件重建；退出 1 表示未重建；125 或其它退出码表示无法判断。
+在修复版本的临时 worktree 中执行反向验证，检查 revert 是否干净，以及触发条件是否重建。判据命令沿用三态：退出 0 表示触发条件重建；退出 1 表示未重建；125 或其它退出码表示无法判断。
 
-- revert 不干净通常说明后续提交继续改过同一区域，结论以 B 为主并注明。
+- 普通提交：`git revert --no-commit <cand>`。
+- merge 提交：使用 `git revert -m <mainline> --no-commit <cand>`。默认 mainline=1（first-parent），与方法 B 的 `git show -m --first-parent` 一致；可用 `verify.sh --mainline N` 显式指定其它父提交。指定越界或无法确定主线时输出 `inconclusive`，不报告验证通过。
+- revert 不干净（冲突）不能解释为“候选不是修复”，输出 `inconclusive`，结论以 B 为主并注明。
+- revert 在临时 worktree 中进行，用户工作区、索引、未跟踪文件与已有 worktree 不受影响；异常退出与信号中断由同一 trap 清理临时资源。
 - 候选混有无关改动时，结论注明反向验证针对整个 commit。
 - 候选早于问题版本时，改为在问题版本上 `git cherry-pick -n <cand>` 观察报错是否消失。
 

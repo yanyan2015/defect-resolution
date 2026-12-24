@@ -693,7 +693,7 @@ Write-Step "4/5 写入安装元信息"
 #   targetDir   目标目录（卸载时校验"这个目录确实是本工具的"）
 $meta = [ordered]@{
     installedAt   = (Get-Date).ToString('o')
-    version       = '0.1.0'
+    version       = '0.1.5'
     repoRoot      = $repoRoot
     bashPath      = $gitBash
     bashBinDir    = $binDir

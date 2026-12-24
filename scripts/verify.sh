@@ -5,7 +5,7 @@
 #   verify.sh <repo> <candidate> --A <问题版本> --B <修复版本>
 #             [--path P]... [--sym S]... [--symfile FILE] [--range S,E]
 #             [--fixed FILE] [--run-cmd 'CMD'] [--no-run] [--keep] [--context N]
-#             [--timeout SEC]
+#             [--timeout SEC] [--mainline N]
 #
 # --run-cmd 三态退出码：0=VERIFIED_BAD，1=VERIFIED_GOOD，125 或其它=UNKNOWN。
 # 只有明确的 1 才算缺陷已消失；非预期退出码和超时均按 UNKNOWN 跳过。
@@ -13,6 +13,8 @@
 #
 # 所有 checkout / bisect / revert 都在临时 worktree 中执行，不触碰用户工作区。
 # --keep 保留 worktree 供排查并输出清理命令；--timeout 默认 300 秒。
+# --mainline N：merge commit 反向验证（revert）使用的父提交编号；默认 1（first-parent），
+#               与 git show -m --first-parent 的展示策略一致。普通提交忽略但显式指定会报错。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib.sh
@@ -20,7 +22,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 REPO=""; CAND=""; AA=""; BB=""
 PATHS=(); SYMS=(); SYMFILE=""; RANGE=""; FIXED=""
-RUNCMD=""; NO_RUN=0; KEEP=0; CTX=3
+RUNCMD=""; NO_RUN=0; KEEP=0; CTX=3; MAINLINE=""
 # 判据命令的截止时间（秒）。默认取 lib.sh 的默认值，可用 --timeout 覆盖。
 CRIT_TIMEOUT=""
 while [ $# -gt 0 ]; do
@@ -43,11 +45,13 @@ while [ $# -gt 0 ]; do
     --run-cmd=*)   RUNCMD="${1#*=}"; shift ;;
     --timeout)     CRIT_TIMEOUT="${2:-}"; shift 2 ;;
     --timeout=*)   CRIT_TIMEOUT="${1#*=}"; shift ;;
+    --mainline)    MAINLINE="${2:-}"; shift 2 ;;
+    --mainline=*)  MAINLINE="${1#*=}"; shift ;;
     --no-run)      NO_RUN=1; shift ;;
     --keep)        KEEP=1; shift ;;
     --context)     CTX="${2:-3}"; shift 2 ;;
     --context=*)   CTX="${1#*=}"; shift ;;
-    -h|--help)     sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '2,24p' "$0"; exit 0 ;;
     -*)            die "未知参数: $1" ;;
     *)             if [ -z "$REPO" ]; then REPO="$1"; elif [ -z "$CAND" ]; then CAND="$1"; else die "多余参数: $1"; fi; shift ;;
   esac
@@ -58,6 +62,19 @@ REPO=$(cd "$REPO" && pwd)
 CAND=$(resolve_ref "$REPO" "$CAND") || die "候选 commit 无法解析: $CAND"
 CAND_P=$(git -C "$REPO" rev-parse --verify --quiet "${CAND}^" 2>/dev/null || true)
 [ -n "$CAND_P" ] || die "候选 commit 没有父提交（根提交），无法做父提交对比"
+CAND_PARENT_COUNT=$(git -C "$REPO" rev-list --parents -n 1 "$CAND" 2>/dev/null | awk '{ print NF - 1 }')
+case "$CAND_PARENT_COUNT" in ''|*[!0-9]*) CAND_PARENT_COUNT=0 ;; esac
+CAND_IS_MERGE=0
+[ "$CAND_PARENT_COUNT" -ge 2 ] && CAND_IS_MERGE=1
+if [ -n "$MAINLINE" ]; then
+  case "$MAINLINE" in *[!0-9]*|'') die "--mainline 必须是正整数: $MAINLINE" ;; esac
+  [ "$MAINLINE" -ge 1 ] || die "--mainline 必须 >= 1: $MAINLINE"
+  if [ "$CAND_IS_MERGE" != "1" ]; then
+    die "--mainline 只适用于 merge commit；候选 $(short_sha "$REPO" "$CAND") 只有 ${CAND_PARENT_COUNT} 个父提交"
+  fi
+else
+  [ "$CAND_IS_MERGE" = "1" ] && MAINLINE=1
+fi
 
 # 判据命令的截止时间。校验集中在 criterion_timeout 里：
 # 显式参数、环境变量 DR_CRITERION_TIMEOUT 哪个非法都**报错**而不是悄悄用默认值
@@ -373,6 +390,11 @@ else
     printf '  这里退化为静态推演：见方法 B 的父提交对比）\n'
     RES_C="n/a(候选非修复版本祖先)"
   else
+    if [ "$CAND_IS_MERGE" = "1" ] && [ "$MAINLINE" -gt "$CAND_PARENT_COUNT" ]; then
+      printf '（候选是 merge commit（%s 个父提交），--mainline=%s 超出范围 —— 无法确定主线，判为 inconclusive）\n' \
+        "$CAND_PARENT_COUNT" "$MAINLINE"
+      RES_C="inconclusive(mainline ${MAINLINE} 超出父提交数 ${CAND_PARENT_COUNT})"
+    else
     TMP2=$(mktmpdir)
     WT2="$TMP2/wt"
     if ! git -C "$REPO" worktree add --detach "$WT2" "$BB" >/dev/null 2>&1; then
@@ -382,8 +404,20 @@ else
     else
       # 与方法 A 共用同一套生命周期管理（同一个 EXIT trap）
       wt_register "$WT2" "$TMP2"
+      REVERT_BASE_PARENT="$CAND_P"
+      if [ "$CAND_IS_MERGE" = "1" ]; then
+        REVERT_MAINLINE="$MAINLINE"
+        REVERT_BASE_PARENT=$(git -C "$REPO" rev-parse --verify --quiet "${CAND}^${REVERT_MAINLINE}" 2>/dev/null || true)
+        [ -n "$REVERT_BASE_PARENT" ] || REVERT_BASE_PARENT="$CAND_P"
+        printf '候选是 merge commit（%s 个父提交）：revert 使用 -m %s（主线策略：first-parent 默认，可用 --mainline 覆盖）\n' \
+          "$CAND_PARENT_COUNT" "$REVERT_MAINLINE"
+      fi
       set +e
-      git -C "$WT2" revert --no-commit "$CAND" > "$TMP2/revert.out" 2>&1
+      if [ "$CAND_IS_MERGE" = "1" ]; then
+        git -C "$WT2" revert -m "$REVERT_MAINLINE" --no-commit "$CAND" > "$TMP2/revert.out" 2>&1
+      else
+        git -C "$WT2" revert --no-commit "$CAND" > "$TMP2/revert.out" 2>&1
+      fi
       RRC=$?
       set -e
       if [ "$RRC" -ne 0 ]; then
@@ -399,7 +433,7 @@ else
           RESTORED=0; TOTAL=0
           for p in "${PATHS[@]}"; do
             WTXT=$(cat "$WT2/$p" 2>/dev/null || true)
-            BTXT=$(show_path "$BB" "$p"); PTXT=$(show_path "$CAND_P" "$p")
+            BTXT=$(show_path "$BB" "$p"); PTXT=$(show_path "$REVERT_BASE_PARENT" "$p")
             printf -- '-- %s\n   %-44s %10s %10s %10s\n' "$p" "符号" "修复版本" "回滚后" "父提交"
             for s in "${SYMS[@]}"; do
               b=$(occ "$BTXT" "$s"); r=$(occ "$WTXT" "$s"); a=$(occ "$PTXT" "$s")
@@ -457,6 +491,7 @@ else
       # 注意：真正的删除统一由 wt_cleanup（EXIT trap）负责 ——
       # 这里只把工作树恢复干净，这样 --keep 保留的 worktree 也不会带着脏状态。
       git -C "$WT2" reset --hard >/dev/null 2>&1 || true
+    fi
     fi
   fi
 fi

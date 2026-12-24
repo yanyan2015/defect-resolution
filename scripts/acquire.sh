@@ -31,7 +31,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$SRC" ] || die "用法: acquire.sh <repo-path|url> [ref] [--dest DIR] [--checkout] [--offline]"
 
-# --offline：强制不联网。用于私有/敏感仓库 —— 确保整个取证过程零外发。
+# --offline：关闭 Git 自身网络协议、代理并跳过 fetch（非操作系统级隔离；
+# 不能限制后续用户提供的 --run-cmd 访问网络）。
 # blobless clone 在首次取 blob 时可能触发隐式 fetch，离线模式下必须用完整 clone。
 if [ "$OFFLINE" = "1" ]; then
   export GIT_TERMINAL_PROMPT=0

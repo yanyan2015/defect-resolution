@@ -131,3 +131,12 @@ npm CLI 与 PowerShell 安装器都只做文件复制与带标记的指令段追
 - **用 coreutils `timeout`**：macOS 默认没有，Windows Git Bash 不保证存在。
 - **`git bisect run bash -c "<cmd>"`**：跨平台 shell 引号解析不一致，改用脚本文件。
 - **把全部规则塞进 `SKILL.md`**：每次触发都加载全部细节，重复且难以维护。
+
+## 第二轮：判据扩展性与时间/merge 语义
+
+- **自动判据不是缺陷判据**：只给 `--path` 时，每个路径独立提取坏版本基线，仅报告 `UNCHANGED` / `CHANGED`；逐版本状态保持 `UNKNOWN`，归因状态为 `HEURISTIC_ONLY`，不输出 `FIX_VERSION`。显式静态判据或 `--run-cmd` 才能给出 `VERIFIED_*`。
+- **路径绑定判据**：`--contains-path PATH=TEXT`、`--sym-path PATH=SYM`、`--missing-path PATH=TEXT` 把判据绑定到指定路径，避免一个文件的判据误用到另一个文件；全局 `--missing` 的满足条件改为“任一候选路径含它”，不再要求所有路径同时出现。`--range-path` 支持每个路径独立自动比较范围。
+- **聚合规则**：任一路径/判据明确不满足为 BAD；否则任一检查路径不可读或无法确认（包括重命名、删除）为 UNKNOWN；全部满足才 GOOD。
+- **merge 反向验证**：merge commit 默认 `revert -m 1`（first-parent，与方法 B 的 `git show -m --first-parent` 一致），可用 `--mainline N` 覆盖；mainline 越界无法确定时输出 `inconclusive`，revert 冲突同样为 `inconclusive`。
+- **跨平台超时**：使用 Bash 内建 `SECONDS` 计算实际经过时间，不按固定 tick 数。小数 `sleep` 不可用时每秒轮询，但截止时间仍接近 `--timeout` 设定值；进程组终止失败时降级到组长并告警。
+- **版本基准**：以仓库实际 `package.json` 版本（0.1.0）为唯一基准；所有展示版本号的文件与测试都与之对齐。

@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0" /></a>
+  <a href="package.json"><img src="https://img.shields.io/badge/version-0.1.5-blue?style=flat-square" alt="Version 0.1.5" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/git-2.20%2B-F05032?style=flat-square&logo=git&logoColor=white" alt="Git 2.20+" />
   <img src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.8+" />
@@ -51,7 +51,7 @@
 
 ## Quick start
 
-Drop the skill into Claude Code and hand it three things: **the error**, **where the code lives**, and **the version range**.
+Drop the skill into Claude Code and give it **the error** and **the version range**; **the offending code path** is strongly recommended but not required — when missing, the skill extracts symbols from the log/stack trace and searches for the location instead of refusing the task.
 
 ### Installation
 
@@ -254,7 +254,7 @@ Error:
 Offending code: src/session.py lines 80-95
 ```
 
-Private repositories are analysed locally and the scripts do not initiate network access; code, error text, and commit messages are not sent to external services. Use `acquire.sh --offline` to disable Git network protocols and fetch explicitly (it is not OS-level isolation).
+Private repositories are analysed locally and the forensic scripts themselves do not initiate network access; code, error text, and commit messages are not sent to external services (except commands you supply via `--run-cmd`, which inherit your permissions, environment, proxy and network access). Use `acquire.sh --offline` to disable Git network protocols and fetch explicitly: it constrains Git's own protocols/proxies and skips fetch, and is not OS-level network isolation.
 
 ---
 
@@ -340,7 +340,7 @@ when every release before the first `VERIFIED_GOOD` is `VERIFIED_BAD` and no
 `VERIFIED_BAD` follows it. Gaps (`BAD → UNKNOWN → GOOD`), regressions
 (`GOOD → BAD`), missing baselines, and multiple release lines are reported via
 `ATTRIBUTION_STATUS` (`UNKNOWN_GAP`, `REGRESSION`, `NO_VERIFIED_BAD`,
-`NO_VERIFIED_GOOD`, `MULTIPLE_RELEASE_LINES`) together with
+`NO_VERIFIED_GOOD`, `MULTIPLE_RELEASE_LINES`, `HEURISTIC_ONLY`) together with
 `EARLIEST_VERIFIED_GOOD`, `LAST_VERIFIED_BAD`, `UNKNOWN_GAP`, and
 `FIX_VERSION_RANGE`.
 
@@ -371,7 +371,7 @@ environment failure is worse than no conclusion at all.
 | Input | Required | Form | If missing |
 |---|:---:|---|---|
 | Error output | ✅ | log / stack trace / compiler error | — |
-| Offending code path | ✅ | `file[:function][:line-range]` | — |
+| Offending code path | recommended | `file[:function][:line-range]` | extract symbols from the log/stack trace, search symbols, run repo-wide pickaxe and cross-path discovery; if still not found, state the evidence gap and degrade |
 | Repository | ✅ | **local path** (open-source clone / private project) or `https://…/owner/repo.git` | — |
 | Bad version | strongly recommended | tag / branch / commit / local HEAD | use the fix commit's parent |
 | Good version | recommended | tag / branch / commit | see the fallback chain |
@@ -430,11 +430,11 @@ The skill ships eight forensic scripts, each usable standalone.
 |---|---|---|
 | `acquire.sh` | Stage 0: obtain a repository | `--dest` `--checkout` `--full` `--offline` (disables Git network protocols and fetch; not OS-level isolation) |
 | `anchor.sh` | Stage 1: version anchors | `--path` `--limit`; pass `-` as the good version for fallback mode |
-| `version_bisect.sh` | Stage 1.5: **version-axis** determination | `--path` `--range` `--contains` `--sym` `--missing` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
+| `version_bisect.sh` | Stage 1.5: **version-axis** determination | `--path` `--range` `--range-path` `--contains` `--contains-path` `--sym` `--sym-path` `--missing` `--missing-path` `--run-cmd` `--timeout` `--all-versions` `--tag-list` `--error-file` |
 | `extract_symbols.py` | Stage 2: symbol/keyword extraction | `--kind syms\|greps\|paths` |
 | `collect.sh` | Stage 2: six-channel evidence collection | `--path` `--range` `--sym` `--symfile` `--grepfile` `--fixed` `--wide` `--no-G` `--min-weight` |
 | `inspect.sh` | Stage 3: candidate triage card + version attribution | `--path` `--sym` `--fixed` `--error-file` `--context` |
-| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--keep` `--no-run` |
+| `verify.sh` | Stage 4: three verification methods | `--A` `--B` `--path` `--sym` `--range` `--fixed` `--run-cmd` `--timeout` `--mainline` `--keep` `--no-run` |
 | `report.sh` | When the latest code is still broken: upstream issue draft / fix suggestions; `--report` generates the full analysis report scaffold (anchor card / version attribution / VERIFY lines pre-filled) | the draft is invoked automatically by `version_bisect.sh`; `--report` is called before writing the report in stage 6 |
 
 **Criterion exit-code contract** (identical in `version_bisect.sh` and `verify.sh`):
@@ -467,6 +467,8 @@ judged `UNKNOWN`.
 >
 > Use a wider limit such as `--timeout 1800` when the criterion genuinely needs
 > to run for a long time.
+>
+> Automatic criteria (`--path` only) report only code-snippet `UNCHANGED` / `CHANGED` and never prove the defect is fixed: the script emits `ATTRIBUTION_STATUS=HEURISTIC_ONLY` with `AUTO_TABLE` and leaves `FIX_VERSION` empty. Bind criteria to specific files with `--missing-path PATH=TEXT` / `--contains-path` / `--sym-path` for multi-path cases. Method C revert of a merge commit defaults to `--mainline 1`.
 
 `collect.sh` emits a **weighted evidence table**; the machine-readable line format is:
 
