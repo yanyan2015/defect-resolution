@@ -1590,6 +1590,18 @@ if scenario "node_cli_multi_harness"; then
     assert_contains "$OUT" "Hermes" "list 列出 Hermes Agent"
     assert_contains "$OUT" "Copilot" "list 列出 GitHub Copilot"
 
+    # 管道下游提前退出（grep -q）关闭管道时，Node 不应因 EPIPE 崩溃；
+    # GitHub Actions 的 bash -eo pipefail 会把上游失败当成整个步骤失败。
+    EPIPE_OK=1
+    for _ep in 1 2 3 4 5 6 7 8; do
+      if ! bash -eo pipefail -c "node \"$ROOT/bin/cli.js\" list | grep -q 'Claude Code'" >/dev/null 2>&1; then
+        EPIPE_OK=0
+        break
+      fi
+    done
+    [ "$EPIPE_OK" = "1" ] && ok "list 输出被管道提前关闭时正常退出（EPIPE）" \
+                         || bad "list 输出被管道提前关闭时因 EPIPE 失败"
+
     # 安装（auto 应探测到 claude/gemini/codex）
     OUT=$($CLI install 2>&1)
     assert_contains "$OUT" "Codex CLI" "auto 探测到 Codex"
@@ -2698,6 +2710,12 @@ if scenario "ci_and_doc_contracts"; then
   # YAML 1.1 解析器会把未加引号的 on 当布尔值；quoted "on" 对所有解析器都稳定
   grep -q '^"on":' "$CI" && ok "CI workflow 的 on 键加引号避免 YAML 1.1 歧义" \
     || bad "CI workflow 的 on 键未加引号"
+
+  # 安装测试的假 HOME 里必须至少有一个已安装 harness：默认 auto 探测在空 HOME 下
+  # 找不到任何 harness，install 直接返回，后续 test -f 必然失败。
+  HARNESS_MKDIRS=$(grep -cE '^[[:space:]]*mkdir -p "\$HOME/\.claude"[[:space:]]*$' "$CI" || true)
+  [ "$HARNESS_MKDIRS" -ge 2 ] && ok "CI 的 Node 安装测试先创建 .claude 模拟已安装 harness" \
+    || bad "CI 的 Node 安装测试未创建 .claude 模拟已安装 harness（找到 ${HARNESS_MKDIRS} 处）"
 
   # 版本号：以实际 package.json 为基准，plugin / README / install.ps1 全部一致
   PKGV=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$ROOT/package.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
