@@ -29,6 +29,16 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { HARNESSES, SKILL_NAME, ids, select, home } = require('./harnesses');
 
+// 输出被管道下游提前关闭（例如 `| grep -q`、`| head`）时，Node 默认会抛出
+// EPIPE 并退出；在 GitHub Actions 的 `bash -eo pipefail` 下这会让流水线失败。
+// 下游已经拿到足够内容，这里安静退出即可。
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (err) => {
+    if (err && err.code === 'EPIPE') process.exit(0);
+    throw err;
+  });
+}
+
 // 包根（package.json 所在目录）；npx / 全局安装 / 本地 node bin/cli.js 三种方式都成立
 const PKG_ROOT = path.resolve(__dirname, '..');
 const SKILL_DIR = home('.claude', 'skills', SKILL_NAME);
@@ -113,7 +123,7 @@ function checkRuntime() {
       warn('未找到 bash —— Windows 需要 Git for Windows 自带的 Git Bash：https://git-scm.com/download/win');
       log('        （或改用仓库里的 install.ps1，它会配置 PATH）');
     } else {
-      warn('未找到 bash —— 脚本需要 bash 4+');
+      warn('未找到 bash —— 脚本需要 bash 3.2+');
     }
   }
 }

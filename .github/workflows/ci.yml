@@ -1,6 +1,6 @@
 name: CI
 
-on:
+"on":
   push:
     branches: [main]
   pull_request:
@@ -116,6 +116,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
@@ -137,7 +140,8 @@ jobs:
           set -e
           export HOME="$RUNNER_TEMP/fake-home"
           export USERPROFILE="$RUNNER_TEMP/fake-home"
-          mkdir -p "$HOME"
+          # 默认 auto 探测需要至少一个已安装的 harness；创建 .claude 模拟 Claude Code 已安装
+          mkdir -p "$HOME/.claude"
           node bin/cli.js install
           test -f "$HOME/.claude/skills/defect-resolution/SKILL.md"
           test -f "$HOME/.claude/skills/defect-resolution/.install-info.json"
@@ -169,10 +173,15 @@ jobs:
           export USERPROFILE="$RUNNER_TEMP/fake-home-mh"
           mkdir -p "$HOME/.claude" "$HOME/.gemini" "$HOME/.codex"
 
-          node bin/cli.js list | grep -q 'Claude Code'
-          node bin/cli.js list | grep -q 'Codex CLI'
-          node bin/cli.js list | grep -q 'Gemini CLI'
-          node bin/cli.js list | grep -q 'Copilot'
+          # 不用 `node bin/cli.js list | grep -q`：grep -q 提前退出会关闭管道，
+          # pipefail 下上游可能因 EPIPE 失败。
+          OUT=$(node bin/cli.js list)
+          for name in 'Claude Code' 'Codex CLI' 'Gemini CLI' 'Copilot'; do
+            case "$OUT" in
+              *"$name"*) ;;
+              *) echo "FAIL: list missing $name"; exit 1 ;;
+            esac
+          done
 
           node bin/cli.js install
           test -f "$HOME/.codex/AGENTS.md"
@@ -242,17 +251,22 @@ jobs:
 
       # engines 声明的最低 Node 版本必须**真的**能跑这个包 ——
       # 否则用户满足 engines 声明却装完就崩。
-      - name: Lowest supported Node version can run the CLI
+      # setup-node 是独立 action step，不能与 run 写在同一个 step（Actions schema 只允许二选一）。
+      - name: Set up Node.js 16.7
         uses: actions/setup-node@v4
         with:
           node-version: '16.7.0'
+
+      - name: Lowest supported Node version can run the CLI
         run: |
           set -e
           node --version
+          test "$(node --version)" = "v16.7.0"
           node --check bin/cli.js
           export HOME="$RUNNER_TEMP/fake-home-engines"
           export USERPROFILE="$RUNNER_TEMP/fake-home-engines"
-          mkdir -p "$HOME"
+          # 默认 auto 探测需要至少一个已安装的 harness；创建 .claude 模拟 Claude Code 已安装
+          mkdir -p "$HOME/.claude"
           node bin/cli.js install
           test -f "$HOME/.claude/skills/defect-resolution/SKILL.md"
           node bin/cli.js uninstall

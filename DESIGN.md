@@ -139,4 +139,4 @@ npm CLI 与 PowerShell 安装器都只做文件复制与带标记的指令段追
 - **聚合规则**：任一路径/判据明确不满足为 BAD；否则任一检查路径不可读或无法确认（包括重命名、删除）为 UNKNOWN；全部满足才 GOOD。
 - **merge 反向验证**：merge commit 默认 `revert -m 1`（first-parent，与方法 B 的 `git show -m --first-parent` 一致），可用 `--mainline N` 覆盖；mainline 越界无法确定时输出 `inconclusive`，revert 冲突同样为 `inconclusive`。
 - **跨平台超时**：使用 Bash 内建 `SECONDS` 计算实际经过时间，不按固定 tick 数。小数 `sleep` 不可用时每秒轮询，但截止时间仍接近 `--timeout` 设定值；进程组终止失败时降级到组长并告警。
-- **版本基准**：以仓库实际 `package.json` 版本（0.1.0）为唯一基准；所有展示版本号的文件与测试都与之对齐。
+- **版本基准**：以仓库实际 `package.json` 版本（当前 0.1.5）为唯一基准；所有展示版本号的文件与测试都与之对齐。
