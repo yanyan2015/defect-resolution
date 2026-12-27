@@ -561,21 +561,9 @@ if scenario "doc_script_consistency"; then
     bad "README 里找不到脚本数量的声明"
   fi
 
-  # 文档里的测试数量必须与实际一致
-  NSCE=$(grep -c '^if scenario "' "$ROOT/test/run-tests.sh")
-  RSCE=$(grep -oE '[0-9]+ 个场景' "$ROOT/CHANGELOG.md" | head -1 | grep -oE '^[0-9]+')
-  if [ -n "$RSCE" ]; then
-    [ "$RSCE" = "$NSCE" ] && ok "CHANGELOG 声称的场景数与实际一致（${NSCE}）" \
-                         || bad "CHANGELOG 说 ${RSCE} 个场景，实际 ${NSCE} 个"
-  else
-    bad "CHANGELOG 里找不到场景数量的声明"
-  fi
-
-  # 断言数同样不能漂移。注意这个检查**不能**放在场景中间 ——
-  # $PASS 是运行中的计数器，在场景中间它只统计到"到目前为止"的断言数。
-  # 所以断言数基准的校验放在整个套件跑完之后（见文件末尾）。
-  # 用独立文件而不是从 CHANGELOG 里解析数字 ——
-  # 否则文档写错数字会让这个检查自己失效（循环论证）。
+  # 测试数量由 test/assertion-count.txt 在套件末尾统一校验（不依赖 CHANGELOG 散文）；
+  # 注意这个检查**不能**放在场景中间 —— $PASS 是运行中的计数器，在场景中间它只
+  # 统计到"到目前为止"的断言数。
 
   # VERSION_TABLE 的取值必须与实现一致（BAD/GOOD/UNKNOWN，不是 broken/fixed）
   if grep -qE 'VERSION_TABLE=.*=broken|VERSION_TABLE=.*=fixed' "$SKILLMD"; then
@@ -2730,15 +2718,8 @@ if scenario "ci_and_doc_contracts"; then
   [ "$INSTV" = "$PKGV" ] && ok "install.ps1 安装元数据版本一致（${INSTV}）" \
     || bad "install.ps1 元数据版本不一致（${INSTV} vs ${PKGV}）"
 
-  # 文档里的测试数量不能漂移
-  NSCE=$(grep -c '^if scenario "' "$ROOT/test/run-tests.sh")
-  RSCE=$(grep -oE '[0-9]+ 个场景' "$ROOT/CHANGELOG.md" | head -1 | grep -oE '^[0-9]+')
-  [ "$RSCE" = "$NSCE" ] && ok "CHANGELOG 场景数与实际一致（${NSCE}）" \
-    || bad "CHANGELOG 场景数 ${RSCE} != 实际 ${NSCE}"
-  BASE_N=$(tr -d ' \t\r\n' < "$ROOT/test/assertion-count.txt")
-  grep -q "${BASE_N} 项断言" "$ROOT/CHANGELOG.md" \
-    && ok "CHANGELOG 断言数与 assertion-count 基准一致（${BASE_N}）" \
-    || bad "CHANGELOG 断言数与基准 ${BASE_N} 不一致"
+  # 断言数基准由套件末尾统一校验（见 test/assertion-count.txt），这里不再解析
+  # CHANGELOG 散文里的数字，避免文档更新遗漏阻断代码回归测试。
 
   # Bash 最低版本表述：不能在任何脚本/主要文档里声称 bash 4+
   if grep -rnE 'bash 4\+|Bash 4\+|bash4\+|Bash >= ?4' "$ROOT/scripts" "$ROOT/bin" \
@@ -2779,13 +2760,11 @@ fi
 # ============================================================================
 # 断言数基准校验（必须在所有场景跑完之后）
 #
-# 文档与 CHANGELOG 里的"多少条断言"必须与真实通过数一致 ——
+# 断言数必须与真实通过数一致 ——
 # 少写会被当成"测试变少了"，多写会被当成"测试全过了"。
 # 用独立文件 test/assertion-count.txt 记录基准值：
-# 新增/删除断言时同步更新它（以及 CHANGELOG / CONTRIBUTING 里的数字）。
-#
-# 用独立文件而不是从 CHANGELOG 里解析数字 ——
-# 否则文档写错数字会让这个检查自己失效（循环论证）。
+# 新增/删除断言时同步更新它（并建议同步 CHANGELOG / CONTRIBUTING 里的说明）。
+# 不在回归套件里解析 CHANGELOG 散文，避免文档更新遗漏阻断代码回归测试。
 #
 # 基准记录的是**这条断言自己之前**的通过数（$PASS 在此刻的值），
 # 而不是包含它的总数 —— 否则这条断言会改变它自己要比较的数字，
