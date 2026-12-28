@@ -368,33 +368,28 @@ for p in ${PATHS[@]+"${PATHS[@]}"}; do
   #   * 文件名可能含 Tab —— 用 "\t" 字面量去 grep 过滤根本匹配不到；
   #   * 文件名可能含换行 —— 只有 NUL 分隔能保证正确。
   # 做法：--format='%x01%H' --name-only -z 让每个提交以 \x01 打头、\0 结尾，
-  # 每个文件名也是 \0 结尾；用 Bash 的 read -d '' 逐条读取。
-  # 不依赖 awk 的 RS='\0'：Ubuntu 默认的 mawk 与 macOS 的 BSD awk 对 NUL
-  # 记录分隔的处理与 gawk 不一致（Windows Git Bash 用的是 gawk，容易漏测）。
+  # 每个文件名也是 \0 结尾；先把 \0 换成单元分隔符（0x1f），再用 awk 逐条解析。
+  # 不直接用 awk 的 RS='\0'：Ubuntu 的 mawk 与 macOS 的 BSD awk 对 NUL
+  # 记录分隔的处理与 gawk 不一致；也不用 Bash 3.2 上语义不稳定的 read -d ''。
   # 注意：-L 形式的路径过滤（"$p\t"）在这里完全不用 —— 改成精确比较。
-  out=$(
-    HB=$(printf '\001')
-    NL='
-'
-    sha=""
-    while IFS= read -r -d '' rec; do
-      # 提交头：\x01 + 40位 sha
-      case "$rec" in
-        "$HB"*) sha=${rec#"$HB"}; continue ;;
-      esac
-      # 文件名记录：去掉 git 在提交头 \0 之后补的那个 \n
-      case "$rec" in
-        "$NL"*) f=${rec#"$NL"} ;;
-        *) f=$rec ;;
-      esac
-      [ -n "$f" ] || continue
-      [ -n "$sha" ] || continue
-      # 精确排除目标文件本身 —— 它由其它通道负责，不算 sibling
-      [ "$f" = "$p" ] && continue
-      printf '%s\t%s\n' "$sha" "$f"
-    done < <(git -C "$REPO" log --format='%x01%H' --name-only -z "$A..$B" -- "$pdir" 2>/dev/null)
-  )
-  out=$(printf '%s\n' "$out" | sort -u | head -n 60 || true)
+  SEP=$(printf '\037')
+  out=$(git -C "$REPO" log --format='%x01%H' --name-only -z "$A..$B" -- "$pdir" 2>/dev/null \
+        | tr '\000' '\037' \
+        | awk -v RS="$SEP" -v target="$p" '
+            {
+              rec = $0
+              # 提交头：\x01 + 40位 sha
+              if (substr(rec, 1, 1) == "\001") { sha = substr(rec, 2); next }
+              # 文件名记录：去掉 git 在提交头 \0 之后补的那个 \n
+              f = rec
+              sub(/^\n/, "", f)
+              if (f == "") next
+              if (sha == "") next
+              # 精确排除目标文件本身 —— 它由其它通道负责，不算 sibling
+              if (f == target) next
+              print sha "\t" f
+            }
+          ' | sort -u | head -n 60 || true)
   if [ -n "$out" ]; then
     while IFS=$'\t' read -r sha f; do
       [ -n "$sha" ] || continue

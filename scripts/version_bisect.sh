@@ -957,7 +957,7 @@ if [ -z "${TOP_FIX:-}" ]; then
       判据结果：$HEAD_REASON
       因此无法给出"修复版本"—— 它还没有被修好。
 EOS
-    if [ -x "$HERE/report.sh" ]; then
+    if [ -f "$HERE/report.sh" ]; then
       DR_REPORT_ERROR_FILE="${DR_ERROR_FILE:-}" \
       DR_REPORT_PATHS="$(IFS=' '; printf '%s' "${PATHS[*]:-}")" \
       DR_REPORT_RANGE="$RANGE" \

@@ -17,6 +17,7 @@ S="$ROOT/scripts"
 
 PASS=0; FAIL=0; SKIP=0
 FAILED_NAMES=""
+FAILED_MSGS=""
 FILTER="${1:-}"
 
 RED=$'\033[31m'; GREEN=$'\033[32m'; DIM=$'\033[2m'; OFF=$'\033[0m'
@@ -52,7 +53,7 @@ scenario() {
 }
 
 ok()   { PASS=$((PASS+1)); printf '  %s✓%s %s\n' "$GREEN" "$OFF" "$1"; }
-bad()  { FAIL=$((FAIL+1)); CURRENT_FAIL=1; printf '  %s✗%s %s\n' "$RED" "$OFF" "$1"; printf '::error title=Regression test failed::%s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); CURRENT_FAIL=1; FAILED_MSGS="${FAILED_MSGS}${FAILED_MSGS:+; }$1"; printf '  %s✗%s %s\n' "$RED" "$OFF" "$1"; printf '::error title=Regression test failed::%s\n' "$1"; }
 info() { printf '    %s%s%s\n' "$DIM" "$1" "$OFF"; }
 
 # 不用 `printf ... | grep -q`：调用方 set -o pipefail 且 haystack 大于管道缓冲区时，
@@ -67,26 +68,40 @@ assert_not_contains() {
   if [[ "$haystack" == *"$needle"* ]]; then bad "$msg (不该出现 '$needle')"; else ok "$msg"; fi
 }
 
+# 候选表里是否有一行以 CAND|<sha>| 开头（纯 Bash，避免依赖不同 grep 的 ERE 转义）
+_has_candidate_line() {
+  local out="$1" sha="$2" line
+  while IFS= read -r line; do
+    case "$line" in
+      "CAND|${sha}|"*) return 0 ;;
+    esac
+  done <<< "$out"
+  return 1
+}
+
 # 断言真修复在候选表里
 assert_candidate() {
-  local out="$1" sha="$2" msg="$3" pat
-  pat=$'\n'"CAND|${sha}|"
-  if [[ $'\n'"$out" == *"$pat"* ]]; then ok "$msg"; else bad "$msg (候选表里没有 $sha)"; fi
+  local out="$1" sha="$2" msg="$3"
+  if _has_candidate_line "$out" "$sha"; then ok "$msg"; else bad "$msg (候选表里没有 $sha)"; fi
 }
 
 # 断言噪声提交**不在**候选表里（至少不在 --min-weight 2 及以上）
 assert_no_candidate() {
-  local out="$1" sha="$2" msg="$3" pat
-  pat=$'\n'"CAND|${sha}|"
-  if [[ $'\n'"$out" == *"$pat"* ]]; then bad "$msg ($sha 不该进候选)"; else ok "$msg"; fi
+  local out="$1" sha="$2" msg="$3"
+  if _has_candidate_line "$out" "$sha"; then bad "$msg ($sha 不该进候选)"; else ok "$msg"; fi
 }
 
 # 断言某提交**排在**另一提交之后（用于"弱信号提交可以有，但不能排在真修复前面"）
 assert_ranked_below() {
   local out="$1" lower="$2" higher="$3" msg="$4"
-  local i_lo i_hi
-  i_lo=$(printf '%s' "$out" | grep -nE "^CAND\|$lower\|"  | head -1 | cut -d: -f1)
-  i_hi=$(printf '%s' "$out" | grep -nE "^CAND\|$higher\|" | head -1 | cut -d: -f1)
+  local i_lo="" i_hi="" ln=0 line
+  while IFS= read -r line; do
+    ln=$((ln+1))
+    case "$line" in
+      "CAND|${lower}|"*)  [ -z "$i_lo" ] && i_lo=$ln ;;
+      "CAND|${higher}|"*) [ -z "$i_hi" ] && i_hi=$ln ;;
+    esac
+  done <<< "$out"
   if [ -z "$i_lo" ]; then ok "${msg}（$lower 未进入候选表）"; return; fi
   if [ -z "$i_hi" ]; then bad "${msg}（$higher 不在候选表里，无法比较）"; return; fi
   if [ "$i_lo" -gt "$i_hi" ]; then ok "$msg"; else bad "${msg}（$lower 排在了 $higher 前面）"; fi
@@ -95,8 +110,16 @@ assert_ranked_below() {
 # 断言候选表里第一个（权重最高）的就是期望的提交
 assert_top_candidate() {
   local out="$1" sha="$2" msg="$3"
-  local top
-  top=$(printf '%s' "$out" | grep -E '^CAND\|' | head -1 | cut -d'|' -f2)
+  local top="" line rest
+  while IFS= read -r line; do
+    case "$line" in
+      "CAND|"*)
+        rest=${line#CAND|}
+        top=${rest%%|*}
+        break
+        ;;
+    esac
+  done <<< "$out"
   if [ "$top" = "$sha" ]; then ok "$msg"; else bad "$msg (第一候选是 ${top}，期望 $sha)"; fi
 }
 
@@ -2797,6 +2820,12 @@ if [ $FAIL -eq 0 ]; then
 else
   printf '%s有失败%s  (%s 通过, %s 失败, %s 跳过)\n' "$RED" "$OFF" "$PASS" "$FAIL" "$SKIP"
   printf '失败场景:%s\n' "${FAILED_NAMES:- （无）}"
+  # GitHub 单次最多展示 10 条 annotation；再输出一条汇总，确保能拿到全部失败断言。
+  _fail_summary="$FAILED_MSGS"
+  if [ "${#_fail_summary}" -gt 3000 ]; then
+    _fail_summary="${_fail_summary:0:3000}..."
+  fi
+  printf '::error title=Regression test failures (%s)::%s\n' "$FAIL" "$_fail_summary"
 fi
 printf '%s────────────────────────────────────────%s\n' "$DIM" "$OFF"
 if [ $FAIL -eq 0 ]; then exit 0; else exit 1; fi
