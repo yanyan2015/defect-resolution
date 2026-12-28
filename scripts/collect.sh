@@ -159,8 +159,11 @@ if [ -n "$FIXED" ]; then
     { line=$0; sub(/\r$/,"",line); gsub(/^[ \t]+|[ \t]+$/,"",line);
       if (length(line) < 8) next;
       if (line ~ /^[[:punct:][:space:]]+$/) next;
-      print line }
-  ' "$FIXED" | awk '!seen[$0]++' | head -n 30 > "$FIXLIST"
+      if (seen[line]++) next;
+      print line;
+      n++;
+      if (n >= 30) exit }
+  ' "$FIXED" > "$FIXLIST"
   while IFS= read -r l; do FIXLINES+=("$l"); done < "$FIXLIST"
 fi
 
@@ -365,24 +368,33 @@ for p in ${PATHS[@]+"${PATHS[@]}"}; do
   #   * 文件名可能含 Tab —— 用 "\t" 字面量去 grep 过滤根本匹配不到；
   #   * 文件名可能含换行 —— 只有 NUL 分隔能保证正确。
   # 做法：--format='%x01%H' --name-only -z 让每个提交以 \x01 打头、\0 结尾，
-  # 每个文件名也是 \0 结尾；再用 awk 以 RS='\0' 逐条解析。
-  # 注意：-L 形式的路径过滤（"$p\t"）在这里完全不用 —— 改成在 awk 里精确比较。
-  out=$(git -C "$REPO" log --format='%x01%H' --name-only -z "$A..$B" -- "$pdir" 2>/dev/null \
-        | awk -v RS='\0' -v target="$p" '
-            {
-              rec = $0
-              # 提交头：\x01 + 40位 sha
-              if (substr(rec, 1, 1) == "\001") { sha = substr(rec, 2); next }
-              # 文件名记录：去掉 git 在 \0 之后补的那个 \n
-              f = rec
-              sub(/^\n/, "", f)
-              if (f == "") next
-              if (sha == "") next
-              # 精确排除目标文件本身 —— 它由其它通道负责，不算 sibling
-              if (f == target) next
-              print sha "\t" f
-            }
-          ' | sort -u | head -n 60 || true)
+  # 每个文件名也是 \0 结尾；用 Bash 的 read -d '' 逐条读取。
+  # 不依赖 awk 的 RS='\0'：Ubuntu 默认的 mawk 与 macOS 的 BSD awk 对 NUL
+  # 记录分隔的处理与 gawk 不一致（Windows Git Bash 用的是 gawk，容易漏测）。
+  # 注意：-L 形式的路径过滤（"$p\t"）在这里完全不用 —— 改成精确比较。
+  out=$(
+    HB=$(printf '\001')
+    NL='
+'
+    sha=""
+    while IFS= read -r -d '' rec; do
+      # 提交头：\x01 + 40位 sha
+      case "$rec" in
+        "$HB"*) sha=${rec#"$HB"}; continue ;;
+      esac
+      # 文件名记录：去掉 git 在提交头 \0 之后补的那个 \n
+      case "$rec" in
+        "$NL"*) f=${rec#"$NL"} ;;
+        *) f=$rec ;;
+      esac
+      [ -n "$f" ] || continue
+      [ -n "$sha" ] || continue
+      # 精确排除目标文件本身 —— 它由其它通道负责，不算 sibling
+      [ "$f" = "$p" ] && continue
+      printf '%s\t%s\n' "$sha" "$f"
+    done < <(git -C "$REPO" log --format='%x01%H' --name-only -z "$A..$B" -- "$pdir" 2>/dev/null)
+  )
+  out=$(printf '%s\n' "$out" | sort -u | head -n 60 || true)
   if [ -n "$out" ]; then
     while IFS=$'\t' read -r sha f; do
       [ -n "$sha" ] || continue
@@ -450,7 +462,7 @@ else
   printf '\n=== 证据明细 ===\n'
   while IFS=$'\t' read -r w n sha; do
     printf '%s  %s\n' "$(short_sha "$REPO" "$sha")" "$(subject_of "$REPO" "$sha")"
-    awk -F'\t' -v s="$sha" '$1==s{printf "   [w%s] %-34s %s\n", $2, $3, $4}' "$DEDUP" | head -n 24
+    awk -F'\t' -v s="$sha" '$1==s{printf "   [w%s] %-34s %s\n", $2, $3, $4; n++; if (n >= 24) exit}' "$DEDUP"
   done < "$RANK"
   printf '\n=== 机器可读 ===\n'
   ROW=0

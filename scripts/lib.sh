@@ -177,7 +177,9 @@ is_first_parent_ancestor() {
   [ -n "$a" ] && [ -n "$b" ] || return 1
   [ "$a" = "$b" ] && return 0
   git -C "$repo" merge-base --is-ancestor "$a" "$b" 2>/dev/null || return 1
-  git -C "$repo" rev-list --first-parent "$b" 2>/dev/null | grep -qxF -- "$a"
+  # 用进程替换让 grep 直接从 rev-list 读，避免 set -o pipefail 下
+  # grep -q 提前退出导致 rev-list 因 SIGPIPE 返回非 0 而误判“不是祖先”。
+  grep -qxF -- "$a" < <(git -C "$repo" rev-list --first-parent "$b" 2>/dev/null)
 }
 
 # 两个 tag 是否在同一条发布线（互为 first-parent 祖先关系）。

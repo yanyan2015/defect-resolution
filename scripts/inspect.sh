@@ -210,7 +210,7 @@ if [ -n "$RANGE" ] && [ "${#PATHS[@]}" -gt 0 ]; then
   printf '(报错行范围 %s；行号以问题版本为准，diff 行号是候选提交侧的)\n' "$RANGE"
 fi
 DIFF=$(git -C "$REPO" show "${SHOW_SCOPE[@]}" --format='' -U"$CTX" --find-renames "$C" ${PATHS[@]+-- "${PATHS[@]}"} 2>/dev/null || true)
-printf '%s\n' "$DIFF" | head -n 250
+printf '%s\n' "$DIFF" | awk 'NR <= 250'
 DN=$(printf '%s\n' "$DIFF" | grep -c '' || true)
 if [ "${DN:-0}" -gt 250 ]; then printf '… diff 共 %s 行，已截断\n' "$DN"; fi
 

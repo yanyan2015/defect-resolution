@@ -420,7 +420,8 @@ if [ -z "$RUNCMD" ] && [ "$EXPLICIT_TOTAL" -eq 0 ] && [ "$CRIT_ACTIVE" -eq 0 ]; 
     if git -C "$REPO" show "$BAD_SHA:$_p" > "$AUTO_DIR/$_ai.raw" 2>/dev/null; then
       if [ -n "$_ar" ]; then
         _s="${_ar%%,*}"; _e="${_ar##*,}"
-        sed -n "${_s},${_e}p" "$AUTO_DIR/$_ai.raw" | head -5 > "$_base"
+        awk -v s="$_s" -v e="$_e" 'NR>=s && NR<=e { print; n++; if (n>=5) exit }' \
+          "$AUTO_DIR/$_ai.raw" > "$_base"
       else
         head -20 "$AUTO_DIR/$_ai.raw" > "$_base"
       fi
@@ -447,12 +448,12 @@ path_readable() {
     return 0
   fi
   local del ren
-  del=$(git -C "$repo" log --diff-filter=D --name-only --format='' -1 "$sha" -- "$p" 2>/dev/null | head -1)
+  del=$(git -C "$repo" log --diff-filter=D --name-only --format='' -1 "$sha" -- "$p" 2>/dev/null | awk 'NR==1 { x=$0 } END { if (x != "") print x }')
   if [ -n "$del" ]; then
     PATH_UNREADABLE_REASON="文件在版本 $sha 之前已被删除"
     return 1
   fi
-  ren=$(git -C "$repo" log --diff-filter=R -M --name-status --format='' -1 "$sha" 2>/dev/null | head -1)
+  ren=$(git -C "$repo" log --diff-filter=R -M --name-status --format='' -1 "$sha" 2>/dev/null | awk 'NR==1 { x=$0 } END { if (x != "") print x }')
   if [ -n "$ren" ]; then
     PATH_UNREADABLE_REASON="文件在版本 $sha 之前被重命名（${ren}）"
     return 1
@@ -488,7 +489,8 @@ check_auto_version() {
     if [ -n "$range" ]; then
       local s e
       s="${range%%,*}"; e="${range##*,}"
-      sed -n "${s},${e}p" "$raw" | head -5 > "$nowf"
+      awk -v s="$s" -v e="$e" 'NR>=s && NR<=e { print; n++; if (n>=5) exit }' \
+        "$raw" > "$nowf"
     else
       head -20 "$raw" > "$nowf"
     fi
@@ -528,7 +530,7 @@ run_criterion() {
   DR_ACTIVE_WT=""
   local out_head=""
   if [ -s "$TMPV/run.out" ]; then
-    out_head=$(sed 's/^/          /' "$TMPV/run.out" 2>/dev/null | head -n 10)
+    out_head=$(awk 'NR <= 10 { print "          " $0 }' "$TMPV/run.out" 2>/dev/null)
   fi
   rm -rf "$TMPV" 2>/dev/null || true
 

@@ -138,7 +138,7 @@ if [ "$REPORT_MODE" = "1" ]; then
       CAND_SUBJ=$(subject_of "$REPO" "$CAND_SHA" || true)
       CAND_DATE=$(date_of "$REPO" "$CAND_SHA" || true)
       CAND_STAT=$(git -C "$REPO" show -m --first-parent --stat --format='' \
-        "$CAND_SHA" 2>/dev/null | head -n 24 || true)
+        "$CAND_SHA" 2>/dev/null | awk 'NR <= 24' || true)
       version_attribution "$REPO" "$CAND_SHA"
       ATTRIB_TAG="$FIRST_CONTAINING_TAG"; ATTRIB_DATE="$FIRST_CONTAINING_DATE"
       ATTRIB_PREV="$PREVIOUS_TAG"; ATTRIB_BRANCHES="$BRANCHES_CONTAINING"
@@ -356,7 +356,7 @@ if [ -n "$ERRFILE" ] && [ -f "$ERRFILE" ]; then
 fi
 
 # 判据文本里挑几个有代表性的符号出来做"可疑点"提示
-SYMS_HINT=$(printf '%s\n' "$CRITERIA" | awk 'length($0)>=4' | head -n 6)
+SYMS_HINT=$(printf '%s\n' "$CRITERIA" | awk 'length($0)>=4 { print; n++; if (n>=6) exit }')
 
 LATEST_SHORT=$(short_sha "$REPO" "$LATEST" 2>/dev/null || printf '%s' "$LATEST")
 LATEST_SUBJ=$(subject_of "$REPO" "$LATEST" 2>/dev/null || true)
@@ -386,11 +386,11 @@ if [ "$IS_OPEN_SOURCE" = "1" ] && [ -n "$ISSUE_URL" ]; then
 
 【提交前先搜一下】
   相同问题可能已经有人报过，先按报错里的关键符号搜一遍：
-    $(printf '%s' "$SYMS_HINT" | head -1 | tr -d '\n')
+    $(printf '%s\n' "$SYMS_HINT" | awk 'NF { print; exit }' | tr -d '\n')
   避免重复提单。搜到了就补充你的复现信息，而不是另开一单。
 
 ------------------------- issue 草稿（从这里复制）-------------------------
-标题：[Bug] $(printf '%s' "$SYMS_HINT" | head -1 | tr -d '\n') 在 ${REPO_NAME} 最新代码上仍有问题
+标题：[Bug] $(printf '%s\n' "$SYMS_HINT" | awk 'NF { print; exit }' | tr -d '\n') 在 ${REPO_NAME} 最新代码上仍有问题
 
 ## 问题描述
 
@@ -427,7 +427,7 @@ $( [ -n "$RUNCMD" ] && printf '%s\n' "$RUNCMD" | sed 's/^/   /' || printf '   # 
 
 ## 期望行为
 
-$(printf '%s\n' "$SYMS_HINT" | head -3 | sed 's/^/  - 上述位置的 /; s/$/ 应当被修正（不再出现该缺陷特征）。/')
+$(printf '%s\n' "$SYMS_HINT" | awk 'NF { print; n++; if (n>=3) exit }' | sed 's/^/  - 上述位置的 /; s/$/ 应当被修正（不再出现该缺陷特征）。/')
 
 ## 补充信息
 
@@ -462,7 +462,7 @@ else
 【结论】
   最新代码 ${LATEST_SHORT}（${LATEST_SUBJ}）上，缺陷特征仍然存在。
   判据：${CRITERIA:+$(
-    printf '%s' "$CRITERIA" | head -1
+    printf '%s' "$CRITERIA" | awk 'NF { print; exit }'
   )}
 $( [ -n "$ORIGIN_URL" ] && printf '  仓库 remote: %s（看起来不是公开的 GitHub/GitLab/Gitee 仓库，按私有项目处理）\n' "$ORIGIN_URL" )
 

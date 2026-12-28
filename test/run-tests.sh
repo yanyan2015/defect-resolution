@@ -52,29 +52,33 @@ scenario() {
 }
 
 ok()   { PASS=$((PASS+1)); printf '  %s✓%s %s\n' "$GREEN" "$OFF" "$1"; }
-bad()  { FAIL=$((FAIL+1)); CURRENT_FAIL=1; printf '  %s✗%s %s\n' "$RED" "$OFF" "$1"; }
+bad()  { FAIL=$((FAIL+1)); CURRENT_FAIL=1; printf '  %s✗%s %s\n' "$RED" "$OFF" "$1"; printf '::error title=Regression test failed::%s\n' "$1"; }
 info() { printf '    %s%s%s\n' "$DIM" "$1" "$OFF"; }
 
+# 不用 `printf ... | grep -q`：调用方 set -o pipefail 且 haystack 大于管道缓冲区时，
+# grep 提前退出会让 printf 收到 SIGPIPE，整个管道变成非 0（macOS 管道缓冲区较小）。
 assert_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if printf '%s' "$haystack" | grep -qF -- "$needle"; then ok "$msg"; else bad "$msg (未找到 '$needle')"; fi
+  if [[ "$haystack" == *"$needle"* ]]; then ok "$msg"; else bad "$msg (未找到 '$needle')"; fi
 }
 
 assert_not_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if printf '%s' "$haystack" | grep -qF -- "$needle"; then bad "$msg (不该出现 '$needle')"; else ok "$msg"; fi
+  if [[ "$haystack" == *"$needle"* ]]; then bad "$msg (不该出现 '$needle')"; else ok "$msg"; fi
 }
 
 # 断言真修复在候选表里
 assert_candidate() {
-  local out="$1" sha="$2" msg="$3"
-  if printf '%s' "$out" | grep -qE "^CAND\|$sha\|"; then ok "$msg"; else bad "$msg (候选表里没有 $sha)"; fi
+  local out="$1" sha="$2" msg="$3" pat
+  pat=$'\n'"CAND|${sha}|"
+  if [[ $'\n'"$out" == *"$pat"* ]]; then ok "$msg"; else bad "$msg (候选表里没有 $sha)"; fi
 }
 
 # 断言噪声提交**不在**候选表里（至少不在 --min-weight 2 及以上）
 assert_no_candidate() {
-  local out="$1" sha="$2" msg="$3"
-  if printf '%s' "$out" | grep -qE "^CAND\|$sha\|"; then bad "$msg ($sha 不该进候选)"; else ok "$msg"; fi
+  local out="$1" sha="$2" msg="$3" pat
+  pat=$'\n'"CAND|${sha}|"
+  if [[ $'\n'"$out" == *"$pat"* ]]; then bad "$msg ($sha 不该进候选)"; else ok "$msg"; fi
 }
 
 # 断言某提交**排在**另一提交之后（用于"弱信号提交可以有，但不能排在真修复前面"）
@@ -451,7 +455,7 @@ if scenario "syntax_and_lint"; then
     bad "extract_symbols.py 编译失败"
   fi
   # set -e 陷阱：管道消费者函数的最后一个命令返回非 0 会杀死脚本
-  if grep -qE '^\s*record_log\(\)' "$S/collect.sh"; then
+  if grep -qE '^[[:space:]]*record_log\(\)' "$S/collect.sh"; then
     grep -A20 'record_log()' "$S/collect.sh" | grep -q 'return 0' \
       && ok "record_log 有 return 0 保护" || bad "record_log 缺少 return 0（set -e 陷阱）"
   fi
@@ -515,7 +519,7 @@ if scenario "doc_script_consistency"; then
     if [ -f "$S/$s" ]; then ok "脚本存在：$s"; else bad "脚本缺失：$s"; fi
   done
   grep -qF 'defect-resolution' "$SKILLMD" && ok "SKILL.md 存在且提到 skill 名" || bad "SKILL.md 缺失"
-  grep -qE '^name:\s*defect-resolution' "$SKILLMD" && ok "SKILL.md frontmatter name 正确" || bad "SKILL.md frontmatter name 缺失"
+  grep -qE '^name:[[:space:]]*defect-resolution' "$SKILLMD" && ok "SKILL.md frontmatter name 正确" || bad "SKILL.md frontmatter name 缺失"
   grep -qE '^description:' "$SKILLMD" && ok "SKILL.md 有 description" || bad "SKILL.md 缺 description"
   # SKILL.md 里提到的每个脚本都必须真实存在
   # 只检查"本 skill 自己的脚本"—— SKILL.md 里也会提到 setup.py/Makefile 这类
@@ -1131,7 +1135,7 @@ if scenario "verify_keep_preserves_worktree"; then
                     || bad "--keep 后 worktree 没有保留（数量 ${WT_N2}）"
 
   # 提示里给出的路径必须真实存在
-  KEPT=$(printf '%s' "$OUT" | grep -E "^\s*路径:" | head -1 | sed 's/.*路径: *//')
+  KEPT=$(printf '%s' "$OUT" | grep -E "^[[:space:]]*路径:" | head -1 | sed 's/.*路径: *//')
   if [ -n "$KEPT" ] && [ -d "$KEPT" ]; then
     ok "--keep 提示里的路径真实存在"
   else
